@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Iterable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
-from .matchup import LineupAudit, TeamOutlook
+from .matchup import LineupAudit
 from .models import LineupPlan, Move, Player, WriteResult
 from .optimizer import OptimizerSettings, breakeven_probability
 from .trade import TradeReport
@@ -61,6 +61,7 @@ def move_lines(moves: Sequence[Move]) -> list[str]:
 def uncertain_lines(players: Iterable[Player], plan: LineupPlan, settings: OptimizerSettings, tz: ZoneInfo) -> list[str]:
     by_pid = {p.pid: p for p in players}
     starters = {a.player.pid for a in plan.assignments if a.player}
+    shared = {b for b in plan.hedges.values() if list(plan.hedges.values()).count(b) > 1}
     out = []
     for p in sorted(by_pid.values(), key=lambda x: -x.proj):
         if p.slot == "IR" or not p.status or p.prob >= 1.0:
@@ -72,6 +73,8 @@ def uncertain_lines(players: Iterable[Player], plan: LineupPlan, settings: Optim
             backup = by_pid.get(plan.hedges.get(p.pid, ""))
             tail = (f" — titular; si sale inactivo entra {backup.name} ({backup.proj:.2f}, {when(backup.kickoff, tz)})"
                     if backup else " — titular SIN respaldo que juegue después")
+            if backup and backup.pid in shared:
+                tail += " (es el mismo suplente de otro dudoso: cubre a uno solo; el esperado ya lo cuenta así)"
         elif p.prob == 0.0:
             tail = " — fuera"
         else:
@@ -117,8 +120,9 @@ def lineup_report(
     else:
         lines.append("Tu alineación ya es la de más puntos esperados con estas proyecciones y estos estados de "
                      "lesión. No hay cambios.")
-    lines.append(f"Proyección Yahoo (suma simple): {before.naive:.2f} → {plan.naive:.2f}")
-    lines.append(f"Valor esperado con riesgo de inactivos: {before.ev:.2f} → {plan.ev:.2f}")
+    lines.append(f"Suma simple (proyecciones sumadas): {before.naive:.2f} → {plan.naive:.2f}")
+    lines.append(f"Esperado (dudosos × su probabilidad de jugar, más el suplente que entraría): "
+                 f"{before.ev:.2f} → {plan.ev:.2f}")
     lines.append("Alineación recomendada:")
     lines += lineup_table(plan)
     doubts = uncertain_lines(players, plan, settings, tz)
@@ -179,68 +183,83 @@ def claims_report(
     return "\n".join(lines)
 
 
-def matchup_report(
-    week: int,
-    my_name: str,
-    opp_name: str,
-    mine: TeamOutlook,
-    opp: TeamOutlook,
-    audit: LineupAudit,
-    wp_now: float,
-    wp_fixed: float,
-) -> str:
-    lines = [f"Semana {week}: {my_name} vs {opp_name}"]
-    if mine.scored or opp.scored:
-        lines.append(f"Puntos ya anotados: {mine.scored:.2f} vs {opp.scored:.2f} "
-                     f"(les faltan por jugar: tú {mine.pending}, rival {opp.pending})")
-    lines.append(f"Final esperado: {mine.mean:.2f} vs {opp.mean:.2f}")
-    if audit.fixable > 0.01:
-        lines.append(f"Si el rival corrige lo que todavía puede mover: {opp.mean + audit.fixable:.2f} ({audit.fixable:+.2f})")
-    if mine.pending == 0 and opp.pending == 0:
-        lines.append("Todos los partidos terminaron: " + ("GANASTE" if wp_now > 0.5 else "perdiste" if wp_now < 0.5 else "empate"))
+def forecast_lines(fc) -> list[str]:
+    """The week's game, printed with the same words and numbers by cells 4, 5, 5b and 5d."""
+    src = "proyección propia" if fc.source == "propia" else "proyección de Yahoo"
+    lines = [f"PARTIDO semana {fc.week}: {fc.my_name} vs {fc.opp_name} (mismo cálculo en las celdas 4, 5, 5b y 5d)"]
+    if fc.my_scored or fc.opp_scored:
+        lines.append(f"  Puntos ya anotados: {fc.my_scored:.2f} vs {fc.opp_scored:.2f} "
+                     f"(les faltan por jugar: tú {fc.my_pending}, rival {fc.opp_pending})")
+    mine = f"  Tú:    suma simple {fc.my_simple:.2f} · esperado {fc.my_ev:.2f} ± {fc.my_sd:.0f}"
+    if abs(fc.my_now_ev - fc.my_ev) > 0.05:
+        mine += f" con la alineación recomendada ({fc.my_now_ev:.2f} con la que tienes hoy en Yahoo)"
+    lines.append(mine)
+    theirs = f"  Rival: suma simple {fc.opp_simple:.2f} · esperado {fc.opp_ev:.2f} ± {fc.opp_sd:.0f} con su mejor alineación"
+    if abs(fc.opp_now_ev - fc.opp_ev) > 0.05:
+        theirs += f" ({fc.opp_now_ev:.2f} con la que tiene hoy)"
+    lines.append(theirs)
+    if fc.live and fc.my_pending == 0 and fc.opp_pending == 0:
+        lines.append("  Todos los partidos terminaron: " + ("GANASTE" if fc.my_ev > fc.opp_ev
+                                                               else "perdiste" if fc.my_ev < fc.opp_ev else "empate"))
     else:
-        lines.append(f"Probabilidad de ganar (modelo normal): {_pct(wp_now)}"
-                     + (f" · {_pct(wp_fixed)} si el rival corrige" if audit.fixable > 0.01 else ""))
+        line = f"  Probabilidad de ganar: {_pct(fc.win_prob)}"
+        if abs(fc.win_prob_now - fc.win_prob) >= 0.005:
+            line += f" ({_pct(fc.win_prob_now)} si él no corrige su alineación)"
+        lines.append(line)
+    lines.append(f"  Método: {src}. «Suma simple» = proyecciones sumadas. «Esperado» = cada dudoso × su probabilidad "
+                 "de jugar, más el suplente que entraría si sale inactivo (cada suplente cubre a uno). «±» = variación "
+                 "típica de un equipo en una semana" + (f", ajustada con tu liga (× {fc.sd_scale:.2f})"
+                                                       if abs(fc.sd_scale - 1.0) > 0.01 else "") + ".")
+    return lines
+
+
+def matchup_report(fc, audit: LineupAudit) -> str:
+    lines = forecast_lines(fc)
     if audit.issues:
-        lines.append("Errores que el rival todavía puede corregir:")
+        lines.append("Errores que el rival todavía puede corregir (con el mismo descuento por dudosos):")
         lines += [f"  • {x}" for x in audit.issues]
-    lines.append("La probabilidad es una estimación con volatilidades típicas por posición, no un dato de Yahoo.")
+    lines.append("La probabilidad es una estimación, no un dato de Yahoo.")
     return "\n".join(lines)
+
+
+def _tag(p: Optional[Player]) -> str:
+    if p is None:
+        return "(vacío)"
+    status = f" [{p.status} {_pct(p.prob)}]" if p.status and p.prob < 1 else ""
+    value = 0.0 if p.prob <= 0 else p.proj
+    return f"{p.name} {value:.1f}{status}"
 
 
 def preview_report(pv: dict) -> str:
     """Next-opponent scouting report (see Autopilot.preview)."""
+    fc = pv["forecast"]
     lines = [f"Semana {pv['week']}: {pv['my_name']} vs {pv['opp_name']}"]
+    me, him = pv.get("my_place"), pv.get("opp_place")
+    if me:
+        line = f"Clasificación (de los marcadores reales): vas {me['rank']}.º, {me['w']}-{me['l']}"
+        line += (f"-{me['t']}" if me["t"] else "") + f", {me['pf']:.1f} pts a favor"
+        if him:
+            line += f" · él va {him['rank']}.º, {him['w']}-{him['l']}" + (f"-{him['t']}" if him["t"] else "")
+        lines.append(line)
     hist = pv["history"]
     if hist:
-        lines.append("Resultados anteriores (tú / rival):")
+        lines.append("Resultados anteriores (tú / rival; G = ganó, P = perdió):")
         for h in hist:
             mine = "—" if h["mine"] is None else f"{h['mine']:.2f} ({h['mine_result']})"
             his = "—" if h["opp"] is None else f"{h['opp']:.2f} ({h['opp_result']})"
             lines.append(f"  S{h['week']}: {mine}  /  {his}")
-        mine_avg, opp_avg = pv["my_avg"], pv["opp_avg"]
-        if mine_avg is not None and opp_avg is not None:
-            lines.append(f"Promedio: tú {mine_avg:.2f} · rival {opp_avg:.2f} ({mine_avg - opp_avg:+.2f})")
-    lines.append(f"Proyección de la semana {pv['week']} (mejor alineación de cada uno): "
-                 f"tú {pv['my_total']:.2f} · rival {pv['opp_total']:.2f} ({pv['my_total'] - pv['opp_total']:+.2f})")
-    lines.append(f"Probabilidad de ganar (modelo normal): {_pct(pv['win_probability'])}")
-    lines.append("Posición por posición (puntos esperados, ya descontado el riesgo de lesión):")
+        if pv["my_avg"] is not None and pv["opp_avg"] is not None:
+            lines.append(f"Promedio en la temporada: tú {pv['my_avg']:.2f} · rival {pv['opp_avg']:.2f}")
+    lines += forecast_lines(fc)
+    lines.append("Posición por posición (proyección de cada uno; [Q 75%] = dudoso y su probabilidad de jugar):")
     for row in pv["slots"]:
-        m, o = row["mine"], row["opp"]
-        ms = f"{m.name} {m.expected:.1f}" if m else "(vacío)"
-        os_ = f"{o.name} {o.expected:.1f}" if o else "(vacío)"
-        lines.append(f"  {row['slot']:<6} {ms:<28} vs {os_:<28} {row['diff']:+.1f}")
+        lines.append(f"  {row['slot']:<6} {_tag(row['mine']):<34} vs {_tag(row['opp']):<34} {row['diff']:+.1f}")
+    lines.append(f"  Suma simple: {fc.my_simple:.2f} vs {fc.opp_simple:.2f}; el esperado de arriba descuenta a los dudosos.")
     for who, byes in (("Tus", pv["my_byes"]), ("Sus", pv["opp_byes"])):
         if byes:
             lines.append(f"{who} jugadores en semana de descanso: {', '.join(byes)}")
     lines.append("Estrategia:")
-    lines += [f"  • {s}" for s in pv["strategy"]]
-    if pv["targets"]:
-        lines.append(f"Agentes libres que suben tu alineación de la semana {pv['week']}:")
-        for t in pv["targets"]:
-            lines.append(f"  • {t['name']} ({t['pos']}, {t['avail']}): {t['proj']:.2f} proyectados, "
-                         f"+{t['gain']:.2f} a tu alineación esa semana; promedio resto {t['ros']:.2f}")
-        lines.append("  (Para cuánto pujar usa la celda de waivers: calcula el valor de todo lo que queda.)")
+    lines += [f"  • {x}" for x in pv["strategy"]]
     return "\n".join(lines)
 
 
@@ -254,15 +273,20 @@ def trade_report(rep: TradeReport) -> str:
     return "\n".join(lines)
 
 
+def dead_line(dead) -> str:
+    """The same sentence in cells 5d and 6 (waivers.dead_spots)."""
+    return ("Lugares muertos (no están en tu alineación de esta semana ni de suplentes de un dudoso, no entrarían "
+            "en las próximas 3 y soltarlos no te quita puntos; la misma lista en las celdas 5d y 6): "
+            + ", ".join(f"{p.name} ({p.position})" for p, _ in dead[:5]))
+
+
 def bench_report(dead, upgrades) -> str:
     """Dead roster spots and free bench upgrades (depth for byes and injuries)."""
     if not dead and not upgrades:
         return ""
     lines = ["", "MEJORAS DE BANCA (no suben tus titulares de hoy, pero te dan suplentes para descansos y lesiones):"]
     if dead:
-        lines.append("Lugares muertos en tu roster (no juegan en las próximas 4 semanas ni para cubrir descansos, y "
-                     "soltarlos no te quita puntos): "
-                     + ", ".join(f"{p.name} ({p.position}, {c:.1f} pts)" for p, c in dead[:5]))
+        lines.append(dead_line(dead))
     for u in upgrades:
         how = "puja $1" if u.on_waivers else "agente libre: $0"
         lines.append(f"  → Suelta a {u.drop.name} ({u.drop.position}) y agrega a {u.add.name} ({u.add.position}, "
@@ -275,40 +299,44 @@ def bench_report(dead, upgrades) -> str:
 
 def _who(p) -> str:
     own = f" (Yahoo {p.yahoo_proj:.1f})" if getattr(p, "yahoo_proj", None) is not None else ""
-    return f"{p.name} {p.expected:.1f}{own}"
+    status = f" [{p.status} {_pct(p.prob)}]" if p.status and p.prob < 1 else ""
+    return f"{p.name} {p.proj:.1f}{status}{own}"
 
 
 def win_week_report(d: dict) -> str:
     """Moves for this week's game (see Autopilot.win_week)."""
-    src = "proyección propia" if d.get("own") else "proyección de Yahoo"
-    lines = [f"Semana {d['week']} vs {d['opp_name']} ({src}):",
-             f"  Hoy: tú {d['my_ev']:.1f} ± {d['my_sd']:.0f} · rival {d['opp_ev']:.1f} ± {d['opp_sd']:.0f}"
-             f" → {_pct(d['wp'])} de ganar"]
+    fc = d["forecast"]
+    lines = forecast_lines(fc)
     for who, byes in (("Tus", d["my_byes"]), ("Sus", d["opp_byes"])):
         if byes:
-            lines.append(f"  {who} jugadores en descanso: " + ", ".join(f"{p.name} ({p.position})" for p in byes))
-    empty = [s for s, p in zip(d["slots"], d["lineup"]) if p is None or p.expected <= 0]
-    if empty:
-        lines.append("  ⚠ Puestos sin nadie que juegue: " + ", ".join(empty))
+            lines.append(f"{who} jugadores en descanso: " + ", ".join(f"{p.name} ({p.position})" for p in byes))
+    if d.get("ir_moves"):
+        lines.append("Primero: mueve al IR a " + ", ".join(p.name for p in d["ir_moves"])
+                     + " (libera un lugar sin soltar a nadie).")
+    if d.get("dead"):
+        lines.append(dead_line(d["dead"]) + ". Se sueltan antes que nadie.")
     if not d["options"]:
         lines.append("Ningún agente libre sube tu probabilidad de ganar lo suficiente: no cambies nada.")
         return "\n".join(lines)
     for i, o in enumerate(d["options"], 1):
         head = "MEJOR PLAN" if i == 1 else f"Alternativa {i - 1}"
-        lines.append(f"{head}: {_pct(d['wp'])} → {_pct(o['wp'])} de ganar "
-                     f"(alineación {o['ev']:.1f}, {o['ev'] - d['my_ev']:+.1f} esta semana; "
-                     f"resto de temporada {o['ros']:+.1f} pts)")
+        lines.append(f"{head}: {_pct(d['wp'])} → {_pct(o['wp'])} de ganar (esperado {fc.my_ev:.2f} → {o['ev']:.2f}, "
+                     f"mismo método; resto de temporada {o['ros']:+.1f} pts)")
         drops = o["drops"] + [None] * (len(o["adds"]) - len(o["drops"]))
-        for a, dr, (bid, why) in zip(o["adds"], drops, o["bids"]):
+        for a, dr, (bid, _why) in zip(o["adds"], drops, o["bids"]):
             how = (f"puja ${bid} (waivers {a.owner[2:].strip('()') or ''})".replace(" ()", "")
-                   if a.owner.upper().startswith("W") else "agente libre: agrégalo YA, antes que otro")
-            out = f" — suelta a {dr.name}" if dr else " — sin soltar a nadie (tienes lugar)"
+                   if a.owner.upper().startswith("W") else "agente libre: agrégalo YA, antes que otro (sin puja)")
+            if dr is None:
+                out = " — sin soltar a nadie (tienes lugar)"
+            else:
+                out = f" — suelta a {dr.name}" + (" (lugar muerto)" if dr.pid in o.get("dead", set()) else "")
             lines.append(f"  + {a.name} ({a.position}, {a.team}) {a.proj:.1f} pts{out} · {how}")
         if i == 1:
             lines.append("  Alineación con este plan:")
-            for slot, p in zip(d["slots"], o["lineup"]):
-                lines.append(f"    {slot:<6} {_who(p) if p else '(vacío)'}")
-            if o["bids"] and o["bids"][0][1]:
+            for asg in o["lineup"]:
+                p = asg.player
+                lines.append(f"    {asg.slot:<6} {_who(p) if p else '(vacío)'}")
+            if o["bids"] and o["bids"][0][1] and o["adds"][0].owner.upper().startswith("W"):
                 lines.append(f"  Cómo salió la puja: {o['bids'][0][1]}")
     lines.append("Los puntos del resto de la temporada se cobran: perder 1 punto de alineación en semanas futuras "
                  f"cuesta lo mismo que {d['rate'] * 100:.1f} puntos de % de ganar esta semana.")
@@ -317,14 +345,18 @@ def win_week_report(d: dict) -> str:
     return "\n".join(lines)
 
 
-def bye_radar_report(rows: list) -> str:
-    lines = ["Radar de descansos y huecos (tu mejor alineación de cada semana, proyección de Yahoo por semana):"]
+def bye_radar_report(rows: list, covered: int = 0) -> str:
+    head = ("Radar de descansos" + (f" (desde la semana {rows[0]['week']}; la semana {covered} está en la 5d)"
+                                    if rows and covered else "")
+            + ": tu mejor alineación de cada semana con la proyección de Yahoo, sin descontar dudosos "
+              "(todavía no se sabe quién lo estará); «normal» = tu alineación de una semana sin descansos.")
+    lines = [head]
     for r in rows:
         diff = r["total"] - r["normal"]
         flag = "⚠ " if r["empty"] or diff < -8 else "  "
         lines.append(f"{flag}Semana {r['week']}: {r['total']:.1f} pts ({diff:+.1f} contra tu semana normal)")
         if r["off"]:
-            lines.append("    No juegan: " + ", ".join(f"{p.name} ({p.position}, {p.team})" for p in r["off"]))
+            lines.append("    Titulares que no juegan: " + ", ".join(f"{p.name} ({p.position}, {p.team})" for p in r["off"]))
         if r["empty"]:
             lines.append("    Puestos vacíos: " + ", ".join(r["empty"]))
         for g, c in r["fixes"]:

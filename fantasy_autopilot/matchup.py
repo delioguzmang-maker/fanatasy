@@ -19,6 +19,53 @@ def lineup_sd(players: Iterable[Player]) -> float:
     return math.sqrt(sum((CV.get(p.position, 0.6) * max(p.proj, 0.0)) ** 2 for p in players))
 
 
+def team_sd(starters: Iterable[Player], scale: float = 1.0,
+            sd_of: Callable[[Player], Optional[float]] = lambda p: None) -> float:
+    """Spread of a lineup's final score, the same way for both teams: each starter's weekly variation and
+    the chance he does not play; a game in progress counts half, a finished one nothing. `scale` is the
+    correction learned from this league's past weeks (1.0 until there is enough history)."""
+    var = 0.0
+    for p in starters:
+        if p.game_state == "post":
+            continue
+        if p.game_state == "in":
+            var += (CV.get(p.position, 0.6) * max(p.proj, 0.0) * 0.5) ** 2
+        else:
+            var += player_var(p, sd_of(p))
+    return math.sqrt(var) * scale
+
+
+@dataclass
+class Forecast:
+    """The week's game, computed once and printed the same way by every cell."""
+    week: int
+    my_name: str
+    opp_name: str
+    opp_team_id: str
+    my_simple: float           # plain sum of Yahoo's projections of the recommended starters
+    my_ev: float               # expected: × chance of playing, plus the backup if one is ruled out
+    my_sd: float
+    my_now_ev: float           # the lineup as it is in Yahoo right now, same method
+    opp_simple: float
+    opp_ev: float              # the rival's best lineup, same method
+    opp_sd: float
+    opp_now_ev: float          # the rival's lineup as he has it right now
+    win_prob: float            # against his best lineup
+    win_prob_now: float        # if he leaves his lineup as it is
+    live: bool                 # some games already started (actual points counted)
+    source: str                # "Yahoo" or "propia"
+    sd_scale: float = 1.0
+    my_scored: float = 0.0
+    opp_scored: float = 0.0
+    my_pending: int = 0
+    opp_pending: int = 0
+    plan: object = None        # LineupPlan (mine)
+    opp_plan: object = None    # LineupPlan (rival's best)
+    roster: object = None
+    opp_roster: object = None
+    computed_at: float = 0.0
+
+
 def win_probability(my_mean: float, my_sd: float, opp_mean: float, opp_sd: float) -> float:
     sd = math.sqrt(my_sd ** 2 + opp_sd ** 2)
     if sd < 1e-9:  # every game is over: the score decides
@@ -75,7 +122,8 @@ class LineupAudit:
 
 
 def _points(p: Player) -> float:
-    return 0.0 if (p.on_bye or is_out(p.status)) else max(p.proj, 0.0)
+    """Expected points, the same discount used everywhere (a Questionable player counts × his chance of playing)."""
+    return 0.0 if (p.on_bye or is_out(p.status)) else max(p.proj, 0.0) * p.prob
 
 
 def audit_lineup(players: Sequence[Player], slots: Sequence[str]) -> LineupAudit:
@@ -144,6 +192,7 @@ def win_prob_swap(
     sd_of: Callable[[Player], Optional[float]] = lambda p: None,
     max_sacrifice: float = 1.5,
     min_gain: float = 0.01,
+    sd_scale: float = 1.0,
 ) -> Optional[WinSwap]:
     """Best single starter/bench swap by win probability.
 
@@ -152,7 +201,7 @@ def win_prob_swap(
     `max_sacrifice` expected points are tried."""
     starters = [a.player for a in assignments if a.player is not None]
     var = sum(player_var(p, sd_of(p)) for p in starters)
-    base = win_probability(my_mean, math.sqrt(max(var, 0.0)), opp_mean, opp_sd)
+    base = win_probability(my_mean, math.sqrt(max(var, 0.0)) * sd_scale, opp_mean, opp_sd)
     best: Optional[WinSwap] = None
     for a in assignments:
         p = a.player
@@ -165,7 +214,7 @@ def win_prob_swap(
             if cost > max_sacrifice:
                 continue
             v = var - player_var(p, sd_of(p)) + player_var(b, sd_of(b))
-            wp = win_probability(my_mean - cost, math.sqrt(max(v, 0.0)), opp_mean, opp_sd)
+            wp = win_probability(my_mean - cost, math.sqrt(max(v, 0.0)) * sd_scale, opp_mean, opp_sd)
             if wp - base >= min_gain and (best is None or wp > best.wp_after):
                 best = WinSwap(p.name, b.name, a.slot, p.pid, b.pid, cost, base, wp)
     return best

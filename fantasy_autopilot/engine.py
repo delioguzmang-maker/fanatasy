@@ -34,11 +34,12 @@ from . import report as rpt
 from . import role as role_mod
 from .config import Config
 from .matchup import (
+    Forecast,
     audit_lineup,
-    lineup_sd,
     movable_part,
     started,
     team_outlook,
+    team_sd,
     win_prob_swap,
     win_probability,
 )
@@ -61,6 +62,7 @@ from .trade import evaluate_trade
 from .waivers import (
     WaiverSettings,
     bench_upgrades,
+    dead_spots,
     drop_costs,
     horizon,
     lineup_value,
@@ -209,6 +211,7 @@ class Autopilot:
         self._games: dict[int, dict[str, Game]] = {}
         self._own: dict[int, dict[tuple[str, str], float]] = {}
         self._own_at: dict[int, float] = {}
+        self._forecasts: dict[int, Forecast] = {}
         self._bonus: Optional[dict[str, float]] = None
         self._implied: Optional[dict[tuple[int, int, str], float]] = None
 
@@ -654,12 +657,21 @@ class Autopilot:
             if rescue:
                 extra.append("PUESTO SIN REEMPLAZO EN TU BANCA: agente libre que juega más tarde:")
                 extra += [f"  → {r}" for r in rescue]
-        wswap = None
-        if not gameday and self.cfg.win_prob_lineup:
-            wswap = self.win_prob_advice(week, roster, plan)
-            if wswap is not None:
-                extra.append("PARA GANAR, NO SOLO SUMAR PUNTOS:")
-                extra.append(f"  → {wswap.describe()}")
+        wswap, fc = None, None
+        if not gameday:
+            try:
+                fc = self.forecast(week, roster=roster, plan=plan)
+            except YahooSessionExpired:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self.warnings.append(f"sin rival para la probabilidad de ganar: {exc}")
+        if fc is not None:
+            extra += rpt.forecast_lines(fc)
+            if self.cfg.win_prob_lineup:
+                wswap = self.win_prob_advice(roster, plan, fc)
+                if wswap is not None:
+                    extra.append("PARA GANAR, NO SOLO SUMAR PUNTOS:")
+                    extra.append(f"  → {wswap.describe()}")
         now = self.now_fn()
         if decided and self.cfg.mode == "sugerir":
             kicks = [m.player.kickoff for m in moves if m.player.kickoff is not None and m.player.kickoff > now]
@@ -815,31 +827,11 @@ class Autopilot:
         val = sd.get(p.pid, sd.get(norm_name(p.name)))
         return float(val) if val is not None else None
 
-    def win_prob_advice(self, week: int, roster: Roster, plan: Any) -> Any:
-        """Load this week's opponent and look for a swap that raises the chance to win."""
-        try:
-            html = self.league_home() if not self.cfg.week else self.web.league_home(week).html
-            pair = next(((a, b) if a.team_id == self.cfg.team_id else (b, a)
-                         for a, b in parse.parse_matchups(html) if self.cfg.team_id in (a.team_id, b.team_id)), None)
-            if pair is None:
-                return None
-            opp = self.load_roster(week, team_id=pair[1].team_id)
-            self.enrich(opp.players, week)
-            self.attach_actuals(opp)
-        except YahooSessionExpired:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            self.warnings.append(f"sin rival para la probabilidad de ganar: {exc}")
-            return None
-        if self.cfg.log_status:
-            try:  # rival players' pre-game status too: more cases to calibrate "Questionable"
-                calibration.log_statuses(self.cfg.state_path / "estado_log.csv", week, opp.players, self.now_fn())
-            except OSError:
-                pass
-        theirs = team_outlook(p for p in opp.players if p.is_starter)
+    def win_prob_advice(self, roster: Roster, plan: Any, fc: Forecast) -> Any:
+        """A swap that raises the chance to win against the same rival numbers as every other cell."""
         bench = [p for p in roster.players if p.slot != "IR" and p.pid not in {x.pid for x in plan.starters()}]
-        return win_prob_swap(plan.assignments, bench, plan.ev, theirs.mean, theirs.sd,
-                             sd_of=self._sd_of, max_sacrifice=self.cfg.max_sacrifice)
+        return win_prob_swap(plan.assignments, bench, fc.my_ev, fc.opp_ev, fc.opp_sd, sd_of=self._sd_of,
+                             max_sacrifice=self.cfg.max_sacrifice, sd_scale=fc.sd_scale)
 
     def fa_rescue(self, week: int, roster: Roster, holes: Sequence[str]) -> list[str]:
         """A starter is out and nobody on the bench can replace him: best free agent
@@ -1055,6 +1047,7 @@ class Autopilot:
         active = [p for p in roster.players if p.slot != "IR"]
         ir_moves = [p for p in active if p.ir_eligible and p.slot == "BN"][: roster.open_ir_spots()]
         waiver_roster = [p for p in active if p not in ir_moves]
+        asked = week
         week = self._weekly_for_roster(waiver_roster, week)  # skip a week that is already played
         failed_before = len(self.web.failed_notes)
         candidates = self._candidates(week, roster, slots)
@@ -1075,8 +1068,12 @@ class Autopilot:
                              rival_max_balance=rival_max, replacements=repl,
                              league_bids=history if self.cfg.bid_history_cap else ())
         after = [p for p in waiver_roster if p.pid not in {c.drop.pid for c in claims if c.drop}] + [c.add for c in claims]
+        useful_now = None    # this week's lineup and its backups, as in cell 5d (the next week's when this one is over)
+        if week == asked:
+            plan = optimize_lineup(after, slots, self.opt_settings())
+            useful_now = {p.pid for p in plan.starters()} | set(plan.hedges.values())
         dead, upgrades = bench_upgrades(after, candidates, slots, week, wset, repl,
-                                        exclude={c.add.pid for c in claims})
+                                        exclude={c.add.pid for c in claims}, useful_now=useful_now)
         writes = []
         if claims and (self.cfg.rehearsal or (self.cfg.writes_enabled and self.cfg.auto_claims)):
             browser = self.browser()
@@ -1119,143 +1116,210 @@ class Autopilot:
     def matchup(self, week: Optional[int] = None) -> RunResult:
         self.warnings = []
         week = week or self.week()
-        html = self.league_home() if not self.cfg.week else self.web.league_home(week).html
-        games = parse.parse_matchups(html)
-        pair = next(((a, b) if a.team_id == self.cfg.team_id else (b, a)
-                     for a, b in games if self.cfg.team_id in (a.team_id, b.team_id)), None)
-        if pair is None:
+        fc = self.forecast(week)
+        if fc is None:
             return RunResult("matchup", "Matchup no encontrado", "No encontré tu partido de esta semana en Yahoo.", notify=False)
-        me, opp = pair
-        roster = self.load_roster(week)
-        self.enrich(roster.players, week)
-        self.attach_actuals(roster)
-        opp_roster = self.load_roster(week, team_id=opp.team_id)
-        self.enrich(opp_roster.players, week)
-        self.attach_actuals(opp_roster)
-        mine = team_outlook(p for p in roster.players if p.is_starter)
-        theirs = team_outlook(p for p in opp_roster.players if p.is_starter)
-        if not any(started(p) for p in roster.players):  # before kickoff: count swap hedges too
-            plan = current_plan(roster.players, roster.slots, self.opt_settings())
-            mine.mean = plan.ev
-        movable, free_slots = movable_part(opp_roster.players, roster.slots)
+        movable, free_slots = movable_part(fc.opp_roster.players, fc.roster.slots)
         audit = audit_lineup(movable, free_slots)
-        wp_now = win_probability(mine.mean, mine.sd, theirs.mean, theirs.sd)
-        wp_fixed = win_probability(mine.mean, mine.sd, theirs.mean + audit.fixable, theirs.sd)
-        text = rpt.matchup_report(week, me.name or "Tú", opp.name or "Rival", mine, theirs, audit, wp_now, wp_fixed)
-        return RunResult("matchup", f"Semana {week}: {_pct(wp_now)} de ganar", text,
-                         data={"audit": audit, "win_probability": wp_now, "mine": mine, "opp": theirs})
+        text = rpt.matchup_report(fc, audit)
+        if self.warnings:
+            text += "\nAvisos:\n" + "\n".join(f"  ⚠ {w}" for w in self.warnings)
+        return RunResult("matchup", f"Semana {week}: {_pct(fc.win_prob)} de ganar", text,
+                         data={"audit": audit, "win_probability": fc.win_prob, "forecast": fc})
 
     def preview(self, with_waivers: bool = True, week: Optional[int] = None) -> RunResult:
-        """Scouting report on the next opponent: past scores, week projections slot by
-        slot, win probability, byes, and free agents that raise *that* week's lineup."""
+        """Scouting report on the next opponent: standings, past scores, the week's forecast (the same one
+        cells 4, 5 and 5d print), slot by slot, and byes. Adds, drops and bids: cell 5d."""
         self.warnings = []
-        current = self.week()
-        if week is None:
-            now_roster = self.load_roster(current)
-            self.enrich(now_roster.players, current)
-            active = [p for p in now_roster.players if p.slot != "IR"]
-            done = sum(1 for p in active if started(p) or p.locked)
-            week = current + 1 if done * 2 >= max(1, len(active)) else current
-        games = parse.parse_matchups(self.web.league_home(week).html)
-        pair = next(((a, b) if a.team_id == self.cfg.team_id else (b, a)
-                     for a, b in games if self.cfg.team_id in (a.team_id, b.team_id)), None)
-        if pair is None:
+        week = week or self._target_week()
+        fc = self.forecast(week)
+        if fc is None:
             return RunResult("preview", "Rival no encontrado", f"No encontré tu partido de la semana {week}.", notify=False)
-        me, opp = pair
-
+        me_id, opp_id = self.cfg.team_id, fc.opp_team_id
+        table = self.standings(week - 1)
+        place = {r["team_id"]: r for r in table}
         history = []
-        for w in range(1, week):
-            try:
-                past = parse.parse_matchups(self.web.league_home(w).html)
-            except YahooSessionExpired:
-                raise
-            except Exception:  # noqa: BLE001
-                continue
+        for w, games in sorted(self.results(week - 1).items()):
             row = {"week": w, "mine": None, "mine_result": "", "opp": None, "opp_result": ""}
-            for a, b in past:
-                for side, other in ((a, b), (b, a)):
-                    for key, tid in (("mine", me.team_id), ("opp", opp.team_id)):
-                        if side.team_id == tid and side.score:
-                            row[key] = side.score
-                            row[f"{key}_result"] = ("G" if side.score > (other.score or 0)
-                                                    else "P" if side.score < (other.score or 0) else "E")
+            for a, sa, b, sb in games:
+                for side, mine_score, other_score in ((a, sa, sb), (b, sb, sa)):
+                    for key, tid in (("mine", me_id), ("opp", opp_id)):
+                        if side == tid:
+                            row[key] = mine_score
+                            row[f"{key}_result"] = "G" if mine_score > other_score else "P" if mine_score < other_score else "E"
             history.append(row)
-        mine_scores = [h["mine"] for h in history if h["mine"]]
-        opp_scores = [h["opp"] for h in history if h["opp"]]
-
-        roster = self.load_roster(week)
-        self.enrich(roster.players, week)
-        opp_roster = self.load_roster(week, team_id=opp.team_id)
-        self.enrich(opp_roster.players, week)
-        plan = optimize_lineup(roster.players, roster.slots, self.opt_settings())
-        opp_pool = [p for p in opp_roster.players if p.slot != "IR"]
-        opp_best = assign(opp_pool, roster.slots, lambda p, s: p.expected + 1e-9)
-        opp_total = sum(p.expected for p in opp_best if p is not None)
+        mine_scores = [h["mine"] for h in history if h["mine"] is not None]
+        opp_scores = [h["opp"] for h in history if h["opp"] is not None]
         slots_cmp = []
-        for code in dict.fromkeys(roster.slots):  # same position: best vs best, second vs second
-            mine_s = sorted((a.player for a in plan.assignments if a.slot == code and a.player),
-                            key=lambda p: -p.expected)
-            opp_s = sorted((o for s, o in zip(roster.slots, opp_best) if s == code and o), key=lambda p: -p.expected)
-            for i in range(roster.slots.count(code)):
-                m = mine_s[i] if i < len(mine_s) else None
-                o = opp_s[i] if i < len(opp_s) else None
-                slots_cmp.append({"slot": code, "mine": m, "opp": o,
-                                  "diff": (m.expected if m else 0.0) - (o.expected if o else 0.0)})
-        my_sd = lineup_sd(plan.starters())
-        opp_sd = lineup_sd([p for p in opp_best if p is not None])
-        wp = win_probability(plan.ev, my_sd, opp_total, opp_sd)
-
+        for a, o in zip(fc.plan.assignments, fc.opp_plan.assignments):
+            m, t = a.player, o.player
+            slots_cmp.append({"slot": a.slot, "mine": m, "opp": t,
+                              "diff": (_simple(m) - _simple(t))})
         strategy = []
-        gap = plan.ev - opp_total
-        weak = sorted((r for r in slots_cmp if r["diff"] < -1.0), key=lambda r: r["diff"])
-        if opp_scores and len(opp_scores) >= 2:
-            avg = sum(opp_scores) / len(opp_scores)
-            strategy.append(f"El rival promedia {avg:.1f} pts en {len(opp_scores)} semanas; tu mejor alineación "
-                            f"proyecta {plan.ev:.1f} ({plan.ev - avg:+.1f} contra su promedio).")
-        if wp < 0.45:
-            strategy.append(f"Llegas {abs(gap):.1f} pts abajo. Entre dos jugadores parecidos elige el de más techo "
-                            "(el que puede hacer 25+), no el más seguro: necesitas una semana por encima de tu promedio.")
-        elif wp > 0.55:
-            strategy.append(f"Llegas {gap:.1f} pts arriba. Entre dos jugadores parecidos elige el más seguro "
+        gap = fc.my_ev - fc.opp_ev
+        if fc.win_prob < 0.45:
+            strategy.append(f"Llegas {abs(gap):.1f} pts abajo (esperado). Entre dos jugadores parecidos elige el de más "
+                            "techo: necesitas una semana por encima de tu promedio.")
+        elif fc.win_prob > 0.55:
+            strategy.append(f"Llegas {gap:.1f} pts arriba (esperado). Entre dos jugadores parecidos elige el más seguro "
                             "(más balones garantizados): no te hace falta arriesgar.")
         else:
-            strategy.append("Partido parejo: cada punto de banca cuenta. Revisa inactivos el domingo antes de las 11:30 am (Este).")
+            strategy.append("Partido parejo: cada punto de banca cuenta.")
+        weak = sorted((r for r in slots_cmp if r["diff"] < -1.0), key=lambda r: r["diff"])
         if weak:
-            strategy.append("Donde él es más fuerte: " + ", ".join(f"{r['slot']} ({r['diff']:+.1f})" for r in weak[:3])
-                            + ". Ahí es donde un agente libre te acerca más.")
-        risky = [p for p in plan.starters() if 0 < p.prob < 1]
+            strategy.append("Donde él proyecta más: " + ", ".join(f"{r['slot']} ({r['diff']:+.1f})" for r in weak[:3]) + ".")
+        risky = [x for x in fc.plan.starters() if 0 < x.prob < 1]
         if risky:
-            strategy.append("Dudosos en tu alineación: " + ", ".join(f"{p.name} ({p.status}, {_pct(p.prob)})" for p in risky)
-                            + ". Ten listo un suplente que juegue igual o más tarde.")
-
-        targets = []
-        if with_waivers:
-            pool = [p for p in roster.players if p.slot != "IR"]
-            base = best_total(pool, roster.slots, lambda p: p.expected)
-            for c in self._candidates(week, roster, roster.slots):
-                val = c.weekly.get(week, 0.0)
-                gain = best_total(pool + [c], roster.slots,
-                                  lambda p, c=c, val=val: val if p.pid == c.pid else p.expected) - base
-                if gain > 0.5:
-                    ros = sum(c.weekly.values()) / max(1, len(c.weekly))
-                    targets.append({"name": c.name, "pos": c.position, "avail": c.owner, "proj": val,
-                                    "gain": gain, "ros": ros})
-            targets.sort(key=lambda t: -t["gain"])
-            targets = targets[:6]
-
+            backups = fc.plan.hedges
+            by_pid = {x.pid: x for x in fc.roster.players}
+            strategy.append("Dudosos en tu alineación: " + ", ".join(
+                f"{x.name} ({x.status}, {_pct(x.prob)}"
+                + (f"; si sale inactivo entra {by_pid[backups[x.pid]].name}" if x.pid in backups and backups[x.pid] in by_pid
+                   else "; sin suplente que juegue después") + ")" for x in risky) + ".")
+        strategy.append("Altas, bajas y pujas para esta semana: celda 5d (con este mismo cálculo).")
         pv = {
-            "week": week, "my_name": me.name or "Tú", "opp_name": opp.name or "Rival", "history": history,
+            "week": week, "my_name": fc.my_name, "opp_name": fc.opp_name, "history": history,
             "my_avg": sum(mine_scores) / len(mine_scores) if mine_scores else None,
             "opp_avg": sum(opp_scores) / len(opp_scores) if opp_scores else None,
-            "my_total": plan.ev, "opp_total": opp_total, "win_probability": wp, "slots": slots_cmp,
-            "my_byes": [p.name for p in roster.players if p.on_bye and p.slot != "IR"],
-            "opp_byes": [p.name for p in opp_roster.players if p.on_bye and p.slot != "IR"],
-            "strategy": strategy, "targets": targets,
+            "standings": table, "my_place": place.get(me_id), "opp_place": place.get(opp_id),
+            "forecast": fc, "win_probability": fc.win_prob, "slots": slots_cmp,
+            "my_byes": [x.name for x in fc.roster.players if x.on_bye and x.slot != "IR"],
+            "opp_byes": [x.name for x in fc.opp_roster.players if x.on_bye and x.slot != "IR"],
+            "strategy": strategy,
         }
         text = rpt.preview_report(pv)
         if self.warnings:
             text += "\nAvisos:\n" + "\n".join(f"  ⚠ {w}" for w in self.warnings)
-        return RunResult("preview", f"Semana {week} vs {pv['opp_name']}: {_pct(wp)} de ganar", text, data=pv)
+        return RunResult("preview", f"Semana {week} vs {fc.opp_name}: {_pct(fc.win_prob)} de ganar", text, data=pv)
+
+    # ------------------------------------------------------------ standings
+    def results(self, through: int) -> dict[int, list[tuple[str, float, str, float]]]:
+        """Final score of every game of weeks 1..through: {week: [(team_a, score_a, team_b, score_b)]}.
+        Saved in state.json; the last of those weeks is read again (Yahoo corrects stats)."""
+        saved = self.state.data.setdefault("resultados", {})
+        out: dict[int, list[tuple[str, float, str, float]]] = {}
+        changed = False
+        for w in range(1, max(0, through) + 1):
+            if str(w) in saved and w < through:
+                out[w] = [tuple(x) for x in saved[str(w)]]
+                continue
+            try:
+                games = parse.parse_matchups(self.web.league_home(w).html)
+            except YahooSessionExpired:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self.warnings.append(f"no pude leer los resultados de la semana {w}: {exc}")
+                continue
+            rows = [(a.team_id, float(a.score), b.team_id, float(b.score)) for a, b in games
+                    if a.score is not None and b.score is not None and (a.score or b.score)]   # 0-0 = not played
+            if rows:
+                out[w] = rows
+                saved[str(w)] = [list(r) for r in rows]
+                changed = True
+        if changed:
+            self.state.save()
+        return out
+
+    def standings(self, through: Optional[int] = None) -> list[dict[str, Any]]:
+        """Wins, losses and points of every team from the real scores (Yahoo breaks ties by points for)."""
+        through = self._target_week() - 1 if through is None else through
+        try:
+            names = {t.team_id: t.name for t in self.web.teams()}
+        except YahooSessionExpired:
+            raise
+        except Exception:  # noqa: BLE001
+            names = {}
+        table: dict[str, dict[str, float]] = {}
+        for games in self.results(through).values():
+            for a, sa, b, sb in games:
+                for x, sx, sy in ((a, sa, sb), (b, sb, sa)):
+                    r = table.setdefault(x, {"w": 0, "l": 0, "t": 0, "pf": 0.0, "pa": 0.0})
+                    r["pf"] += sx
+                    r["pa"] += sy
+                    r["w" if sx > sy else "l" if sx < sy else "t"] += 1
+        rows = sorted(table.items(), key=lambda kv: (-(kv[1]["w"] + 0.5 * kv[1]["t"]), -kv[1]["pf"]))
+        return [{"rank": i + 1, "team_id": tid, "name": names.get(tid, tid), **r} for i, (tid, r) in enumerate(rows)]
+
+    # ------------------------------------------- one forecast shared by every cell
+    FORECAST_TTL = 600   # seconds: cells run within ten minutes show exactly the same numbers
+
+    def sd_scale(self) -> float:
+        """Correction of the score spread learned from this league's past weeks (cell 7f); 1.0 until then."""
+        try:
+            return min(1.6, max(0.7, float(self.state.data.get("sd_scale", 1.0))))
+        except (TypeError, ValueError):
+            return 1.0
+
+    def opp_settings(self) -> OptimizerSettings:
+        """The rival is a person: his inactive swaps count like yours in 'sugerir' mode."""
+        return OptimizerSettings(hedge_reliability=self.cfg.hedge_reliability_sugerir,
+                                 uncertain_penalty=self.cfg.uncertain_penalty,
+                                 assume_autoswap=self.cfg.assume_autoswap)
+
+    def _plan_for(self, roster: Roster, opt: OptimizerSettings, pins: bool = True) -> Any:
+        return optimize_lineup(
+            roster.players, roster.slots, opt,
+            pins_start=self.resolve(self.cfg.pins_start, roster.players) if pins else (),
+            pins_bench=self.resolve(self.cfg.pins_bench, roster.players) if pins else (),
+        )
+
+    def forecast(self, week: Optional[int] = None, roster: Optional[Roster] = None, plan: Any = None,
+                 refresh: bool = False) -> Optional[Forecast]:
+        """This week's game computed ONCE and the same way for both teams; cells 4, 5, 5b and 5d print it.
+
+        Expected points = Yahoo's projection × the chance of playing, plus the backup who would come in if
+        a starter is ruled out (counted at the reliability of whoever makes the swap). Your side: the
+        recommended lineup. The rival: his best possible lineup with the same method (and, for reference,
+        the one he has set now). One spread (team_sd), one win probability."""
+        week = week or self.week()
+        hit = self._forecasts.get(week)
+        if hit and not refresh and plan is None and time.time() - hit.computed_at < self.FORECAST_TTL:
+            return hit
+        pair = self._opponent(week)
+        if pair is None:
+            return None
+        me, opp = pair
+        if roster is None:
+            roster = self.load_roster(week)
+            self.enrich(roster.players, week)
+            self.attach_actuals(roster)
+        opt = self.opt_settings()
+        if plan is None:
+            plan = self._plan_for(roster, opt)
+        opp_roster = self.load_roster(week, team_id=opp.team_id)
+        self.enrich(opp_roster.players, week)
+        self.attach_actuals(opp_roster)
+        if self.cfg.log_status:
+            try:  # rival players' pre-game status too: more cases to learn the Questionable rate
+                calibration.log_statuses(self.cfg.state_path / "estado_log.csv", week, opp_roster.players, self.now_fn())
+            except OSError:
+                pass
+        oset = self.opp_settings()
+        opp_best = self._plan_for(opp_roster, oset, pins=False)
+        opp_now = current_plan(opp_roster.players, opp_roster.slots, oset)
+        my_now = current_plan(roster.players, roster.slots, opt)
+        live = any(started(p) for p in roster.players + opp_roster.players)
+        scale = self.sd_scale()
+
+        def total(lp: Any) -> float:
+            return team_outlook(lp.starters()).mean if live else lp.ev
+
+        mine, theirs = team_outlook(plan.starters()), team_outlook(opp_best.starters())
+        my_ev, opp_ev = total(plan), total(opp_best)
+        my_sd = team_sd(plan.starters(), scale, self._sd_of)
+        opp_sd = team_sd(opp_best.starters(), scale, self._sd_of)
+        fc = Forecast(
+            week=week, my_name=me.name or "Tú", opp_name=opp.name or "Rival", opp_team_id=opp.team_id,
+            my_simple=plan.naive, my_ev=my_ev, my_sd=my_sd, my_now_ev=total(my_now),
+            opp_simple=opp_best.naive, opp_ev=opp_ev, opp_sd=opp_sd, opp_now_ev=total(opp_now),
+            win_prob=win_probability(my_ev, my_sd, opp_ev, opp_sd),
+            win_prob_now=win_probability(my_ev, my_sd, total(opp_now), team_sd(opp_now.starters(), scale, self._sd_of)),
+            live=live, source="propia" if self._own.get(week) else "Yahoo", sd_scale=scale,
+            my_scored=mine.scored, opp_scored=theirs.scored, my_pending=mine.pending, opp_pending=theirs.pending,
+            plan=plan, opp_plan=opp_best, roster=roster, opp_roster=opp_roster, computed_at=time.time(),
+        )
+        self._forecasts[week] = fc
+        return fc
 
     # ------------------------------------------------- win this week / byes
     def _target_week(self) -> int:
@@ -1275,48 +1339,92 @@ class Autopilot:
         games = self.games(week)
         return (ALL_TEAMS - set(games)) if len(games) >= 10 else None
 
-    def win_week(self, week: Optional[int] = None, max_adds: int = 2, shortlist: int = 8) -> RunResult:
-        """Adds and drops that raise the chance of winning this week's game the most, paying for
-        what they cost the rest of the season (1 point of lineup later ≈ what 1 point is worth
-        this week). For bye weeks: who covers each hole, whom to drop, how much to bid."""
+    def _set_kickoffs(self, players: Sequence[Player], week: int) -> None:
+        """Kickoff times for free agents, so a backup's value counts the same way as in your lineup."""
+        games = self.games(week)
+        for p in players:
+            g = games.get(p.team)
+            if g is not None and p.kickoff is None:
+                p.kickoff = g.kickoff
+
+    def win_week(self, week: Optional[int] = None, max_adds: int = 2, shortlist: int = 8, finalists: int = 15) -> RunResult:
+        """Adds and drops that raise the chance of winning this week's game the most, paying for what they
+        cost the rest of the season (1 point of lineup later ≈ what 1 point is worth this week).
+
+        Starts from the same forecast as cells 4, 5 and 5b. Dead roster spots (players who would not enter
+        your lineup in the coming weeks: out on IR, a second kicker...) are dropped before anyone useful,
+        and an open IR slot is used before dropping anyone. The finalists are valued with the same method
+        as the forecast (backups counted)."""
         self.warnings = []
         week = week or self._target_week()
-        pair = self._opponent(week)
-        if pair is None:
+        fc = self.forecast(week)
+        if fc is None:
             return RunResult("win_week", "Rival no encontrado", f"No encontré tu partido de la semana {week}.", notify=False)
-        me, opp = pair
-        roster = self.load_roster(week)
-        self.enrich(roster.players, week)
-        opp_roster = self.load_roster(week, team_id=opp.team_id)
-        self.enrich(opp_roster.players, week)
+        roster = fc.roster
         slots = roster.slots
+        opt = self.opt_settings()
         active = [p for p in roster.players if p.slot != "IR"]
         roster_limit = len(slots) + roster.bench_size
-
-        def lineup(pool: Sequence[Player]) -> tuple[float, float, list[Optional[Player]]]:
-            chosen = assign(pool, slots, lambda p, s: p.expected + 1e-9)
-            starters = [p for p in chosen if p is not None]
-            return sum(p.expected for p in starters), lineup_sd(starters), chosen
-
-        opp_ev, opp_sd, opp_chosen = lineup([p for p in opp_roster.players if p.slot != "IR"])
-        base_ev, base_sd, base_chosen = lineup(active)
-        base_wp = win_probability(base_ev, base_sd, opp_ev, opp_sd)
-        margin_sd = max(10.0, math.hypot(base_sd, opp_sd))
+        ir_moves = [p for p in active if p.ir_eligible and p.slot == "BN"][: roster.open_ir_spots()]
+        active = [p for p in active if p not in ir_moves]
+        open_spots = max(0, roster_limit - len(active))
+        margin_sd = max(10.0, math.hypot(fc.my_sd, fc.opp_sd))
         rate = 1.0 / (math.sqrt(2 * math.pi) * margin_sd)   # wins per lineup point in an even game
+
+        def fast(pool: Sequence[Player]) -> float:      # screening only: expected points, no backups
+            chosen = assign(pool, slots, lambda p, s: p.expected + 1e-9)
+            return sum(p.expected for p in chosen if p is not None)
+
+        def full(pool: Sequence[Player]) -> tuple[float, float, Any]:   # the forecast's method
+            plan = optimize_lineup(pool, slots, opt,
+                                   pins_start=self.resolve(self.cfg.pins_start, pool),
+                                   pins_bench=self.resolve(self.cfg.pins_bench, pool))
+            return plan.ev, team_sd(plan.starters(), fc.sd_scale, self._sd_of), plan
 
         wset = self.waiver_settings()
         self._weekly_for_roster(active, week)
         future = [w for w in horizon(week + 1, wset)]
         candidates = self._candidates(week, roster, slots)
+        self._set_kickoffs(candidates, week)
         repl = replacement_players(candidates, slots, future, wset)
         base_ros = lineup_value(active, slots, future, wset.discount, repl)[0] if future else 0.0
         costs = drop_costs(active, slots, future, wset, repl) if future else {p.pid: 0.0 for p in active}
         for p in active:
             if role_mod_protected(p, self.cfg.never_drop):
                 costs.pop(p.pid, None)
-        gains = {c.pid: lineup(active + [c])[0] - base_ev for c in candidates}
+        # this week: the forecast's lineup and the backups of its doubtful starters
+        useful_now = {p.pid for p in fc.plan.starters()} | set(fc.plan.hedges.values())
+        # how many of this week and the next ones each player would be in your best lineup
+        starts: dict[str, int] = {p.pid: int(p.pid in useful_now) for p in active}
+        for w in future[:5]:
+            for p in assign(active, slots, lambda q, s, w=w: q.weekly.get(w, 0.0) + 1e-9):
+                if p is not None and p.weekly.get(w, 0.0) > 0:
+                    starts[p.pid] += 1
+        long_out = {p.pid for p in active if p.status in ("IR", "PUP", "NFI", "SUSP")
+                    or (p.prob == 0 and sum(p.weekly.get(w, 0.0) for w in future[:2]) == 0)}
+        dead = dead_spots(active, slots, [week] + future, costs, useful_now)   # the same list as cell 6
+        dead_ids = {p.pid for p, _ in dead}
+
+        def tier(p: Player, adds: Sequence[Player]) -> int:
+            """Among players who would not start: who goes first."""
+            if p.pid in long_out:
+                return 0                                   # injured for weeks
+            if p.pid in dead_ids:
+                return 1                                   # a dead spot: a second kicker, a third quarterback...
+            if starts[p.pid] == 0 and any(a.position == p.position for a in adds):
+                return 2                                   # the add makes him redundant
+            return 3
+
+        def keep(drops: Sequence[Player], adds: Sequence[Player]) -> tuple:
+            return (sum(round(costs.get(d.pid, 0.0)) for d in drops), sum(starts[d.pid] for d in drops),
+                    sum(tier(d, adds) for d in drops), sum(sum(d.weekly.values()) for d in drops))
+
+        keep_value = {p.pid: keep([p], []) for p in active}
+        base_fast = fast(active)
+        gains = {c.pid: fast(active + [c]) - base_fast for c in candidates}
         short = sorted((c for c in candidates if gains[c.pid] > 0.3), key=lambda c: -gains[c.pid])[:shortlist]
-        droppable = [next(p for p in active if p.pid == pid) for pid in sorted(costs, key=costs.get)[:6]]
+        ranked = sorted((p for p in active if p.pid in costs), key=lambda p: keep_value[p.pid])
+        droppable = ranked[:6] + [p for p in ranked[6:] if p.pid in dead_ids or p.pid in long_out][:4]
 
         balance, rival_max, history = self.cfg.faab_balance, None, []
         try:
@@ -1334,42 +1442,44 @@ class Autopilot:
             balance = roster.faab_balance
 
         options = []
+        base_sd_fast = fc.my_sd
         for n in range(1, max_adds + 1):
             for adds in combinations(short, n):
-                need = max(0, len(active) + n - roster_limit)
-                # also the players at the added positions (a third QB is not allowed: drop one)
-                same = [p for p in active if p.pid in costs and any(a.position == p.position for a in adds)]
-                pool_drops = list({p.pid: p for p in droppable + same}.values())
-                drop_sets = [ds for k in range(need, n + 1) for ds in combinations(pool_drops, k)]
-                for drops in drop_sets:
+                need = max(0, n - open_spots)
+                for drops in (ds for k in range(need, n + 1) for ds in combinations(droppable, k)):
                     pool = [p for p in active if p not in drops] + list(adds)
-                    if any(sum(1 for p in pool if p.position == pos) > cap
-                           for pos, cap in wset.position_caps.items() if any(a.position == pos for a in adds)):
-                        continue
-                    ev, sd, chosen = lineup(pool)
-                    wp = win_probability(ev, sd, opp_ev, opp_sd)
+                    ev = fast(pool)
                     ros = (lineup_value(pool, slots, future, wset.discount, repl)[0] - base_ros) if future else 0.0
-                    options.append({"adds": list(adds), "drops": list(drops), "ev": ev, "wp": wp, "ros": ros,
-                                    "score": wp - base_wp + rate * ros, "lineup": chosen})
-        options.sort(key=lambda o: -o["score"])
-        best = [o for o in options if o["score"] > 0.01][:3]
+                    wp = win_probability(ev, base_sd_fast, fc.opp_ev, fc.opp_sd)
+                    quick_base = win_probability(base_fast, base_sd_fast, fc.opp_ev, fc.opp_sd)
+                    options.append({"adds": list(adds), "drops": list(drops), "ros": ros, "pool": pool,
+                                    "quick": wp - quick_base + rate * ros, "keep": keep(drops, adds)})
+        options.sort(key=lambda o: (-round(o["quick"], 4), o["keep"]))
+        best: list[dict] = []
+        for o in options[:finalists]:            # same method as the forecast for the ones that matter
+            ev, sd, plan = full(o["pool"])
+            o.update(ev=ev, sd=sd, wp=win_probability(ev, sd, fc.opp_ev, fc.opp_sd), lineup=list(plan.assignments))
+            o["score"] = o["wp"] - fc.win_prob + rate * o["ros"]
+            best.append(o)
+        best.sort(key=lambda o: (-round(o["score"], 4), o["keep"]))
+        best = [o for o in best if o["score"] > 0.01][:3]
         for o in best:
             o["bids"] = []
+            o["dead"] = {d.pid for d in o["drops"] if d.pid in dead_ids or d.pid in long_out}
             for a, d in zip(o["adds"], o["drops"] + [None] * len(o["adds"])):
                 pool = [p for p in active if d is None or p.pid != d.pid] + [a]
-                gain = lineup(pool)[0] - base_ev
+                gain = fast(pool) - base_fast
                 if future:
                     gain += lineup_value(pool, slots, future, wset.discount, repl)[0] - base_ros
                 waiver = a.owner.upper().startswith("W")
                 o["bids"].append(suggest_bid(max(0.0, gain), horizon(week, wset), balance, wset, rival_max, waiver,
                                              a.position, history if self.cfg.bid_history_cap else ()))
         data = {
-            "week": week, "opp_name": opp.name or "Rival", "my_ev": base_ev, "my_sd": base_sd, "opp_ev": opp_ev,
-            "opp_sd": opp_sd, "wp": base_wp, "options": best, "slots": slots, "lineup": base_chosen,
-            "opp_lineup": opp_chosen, "balance": balance, "rate": rate,
-            "my_byes": [p for p in active if p.on_bye], "opp_byes": [p for p in opp_roster.players
+            "week": week, "forecast": fc, "opp_name": fc.opp_name, "wp": fc.win_prob, "options": best,
+            "slots": slots, "balance": balance, "rate": rate, "ir_moves": ir_moves,
+            "my_byes": [p for p in active if p.on_bye], "opp_byes": [p for p in fc.opp_roster.players
                                                                   if p.on_bye and p.slot != "IR"],
-            "own": bool(self._own.get(week)),
+            "dead": dead,
         }
         if best:
             o = best[0]
@@ -1379,34 +1489,41 @@ class Autopilot:
         if self.warnings:
             text += "\nAvisos:\n" + "\n".join(f"  ⚠ {w}" for w in self.warnings)
         top = best[0] if best else None
-        title = (f"Semana {week}: {_pct(base_wp)} → {_pct(top['wp'])} con " + ", ".join(a.name for a in top["adds"])
-                 if top else f"Semana {week}: {_pct(base_wp)} de ganar; ningún agente libre mejora tu alineación")
+        title = (f"Semana {week}: {_pct(fc.win_prob)} → {_pct(top['wp'])} con " + ", ".join(a.name for a in top["adds"])
+                 if top else f"Semana {week}: {_pct(fc.win_prob)} de ganar; ningún agente libre la sube")
         return RunResult("win_week", title, text, data=data)
 
     def bye_radar(self, weeks_ahead: int = 5, week: Optional[int] = None) -> RunResult:
-        """The next weeks' lineups with byes and injuries counted: which slots go empty or weak,
-        and the free agents who cover each week (pick them up before the rest of the league does)."""
+        """The coming weeks' lineups with byes (schedule) and long injuries: which slots go empty or weak,
+        and the free agents who cover each week (pick them up before the rest of the league does).
+
+        Starts the week after the one cell 5d covers (or at `week`). Only players who would start in a
+        normal week are listed, and future weeks are not discounted for doubtful players (nobody knows yet
+        who will be Questionable then)."""
         self.warnings = []
-        start = week or self._target_week()
+        covered = 0 if week else self._target_week()      # the week cell 5d plans
+        first = week or covered + 1
         current = self.week()
         roster = self.load_roster(current)
         self.enrich(roster.players, current)
         slots = roster.slots
         active = [p for p in roster.players if p.slot != "IR"]
-        start = self._weekly_for_roster(active, start)
-        weeks = list(range(start, min(start + weeks_ahead, self.cfg.last_week + 1)))
-        candidates = self._candidates(start, roster, slots)
+        first = self._weekly_for_roster(active, first)
+        weeks = list(range(first, min(first + weeks_ahead, self.cfg.last_week + 1)))
+        candidates = self._candidates(first, roster, slots)
         typical = {p.pid: (sum(v for v in p.weekly.values() if v > 0) / max(1, sum(1 for v in p.weekly.values() if v > 0)))
                    for p in active}
-        normal = best_total(active, slots, lambda p: typical[p.pid])
+        normal_lineup = [p for p in assign(active, slots, lambda p, s: typical[p.pid] + 1e-9) if p is not None]
+        normal = sum(typical[p.pid] for p in normal_lineup)
+        regulars = {p.pid for p in normal_lineup}
         rows = []
         for w in weeks:
             byes = self._bye_teams(w)
-            off = [p for p in active if (p.team in byes if byes is not None else p.weekly.get(w, 0) == 0)]
             if byes is not None:
                 for p in active + candidates:
                     if p.team in byes and w in p.weekly:
                         p.weekly[w] = 0.0
+            off = [p for p in active if p.pid in regulars and p.weekly.get(w, 0.0) <= 0]
             chosen = assign(active, slots, lambda p, s, w=w: p.weekly.get(w, 0.0) + 1e-9)
             total = sum(p.weekly.get(w, 0.0) for p in chosen if p is not None)
             empty = [s for s, p in zip(slots, chosen) if p is None or p.weekly.get(w, 0.0) <= 0]
@@ -1418,13 +1535,16 @@ class Autopilot:
                         fixes.append((g, c))
                 fixes.sort(key=lambda t: -t[0])
             rows.append({"week": w, "total": total, "normal": normal, "off": off, "empty": empty,
-                         "fixes": fixes[:3]})
-        text = rpt.bye_radar_report(rows)
+                         "fixes": fixes[:3], "byes": byes is not None})
+        text = rpt.bye_radar_report(rows, covered=covered)
         if self.warnings:
             text += "\nAvisos:\n" + "\n".join(f"  ⚠ {w}" for w in self.warnings)
-        worst = min(rows, key=lambda r: r["total"] - r["normal"]) if rows else None
-        title = (f"Byes: la peor semana es la {worst['week']} ({worst['total'] - worst['normal']:+.0f} pts)"
-                 if worst else "Byes: sin datos")
+        bad = [r for r in rows if r["empty"] or r["total"] - r["normal"] < -8]
+        title = ("Descansos: " + "; ".join(
+            f"semana {r['week']} " + (f"sin {', '.join(sorted(set(r['empty'])))}" if r["empty"]
+                                      else f"{r['total'] - r['normal']:+.0f} pts") for r in bad)
+                 if bad else f"Descansos: sin huecos de la semana {weeks[0]} a la {weeks[-1]}" if weeks
+                 else "Descansos: sin datos")
         return RunResult("bye_radar", title, text, data={"weeks": rows})
 
     # ------------------------------------------------- learning from history
@@ -1734,6 +1854,11 @@ def role_mod_protected(p: Player, never_drop: Sequence[str]) -> bool:
 
 def _pct(x: float) -> str:
     return f"{x * 100:.0f}%"
+
+
+def _simple(p: Optional[Player]) -> float:
+    """Yahoo's projection as it adds up in the 'suma simple' (a player ruled out counts 0)."""
+    return 0.0 if p is None or p.prob <= 0 else p.proj
 
 
 _DAYS = {"tue": 0, "wed": 1, "thu": 2, "fri": 3, "sat": 4, "sun": 5, "mon": 6}

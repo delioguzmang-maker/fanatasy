@@ -261,6 +261,45 @@ class BenchUpgrade:
     on_waivers: bool
 
 
+def dead_spots(
+    roster: Sequence[Player],
+    slots: Sequence[str],
+    weeks: Sequence[int],
+    costs: dict[str, float],
+    useful_now: Optional[Iterable[str]] = None,
+    soon_weeks: int = 4,
+    dead_below: float = 0.5,
+) -> list[tuple[Player, float]]:
+    """Roster spots that give your lineup nothing. The same list in cells 5d and 6.
+
+    A dead spot is a player who (1) is not in this week's lineup nor the backup of a doubtful
+    starter (`useful_now`; by default the best lineup of ``weeks[0]``), (2) gives no FLEX depth
+    (a quarterback, kicker or defense, or a runner/receiver projected 0 for the next weeks:
+    injured), (3) would not start in any of the next `soon_weeks` weeks (a kicker or defense
+    may: their bye is covered from free agency for $0-2; a quarterback bye is not), and
+    (4) whose departure costs (almost) no lineup points over the season (`costs`)."""
+    if not weeks:
+        return []
+    by_pid = {p.pid: p for p in roster}
+    if useful_now is None:
+        useful_now = {p.pid for p in assign(roster, slots, lambda p, s: _weekly(p, weeks[0]) + 1e-9)
+                      if p is not None and _weekly(p, weeks[0]) > 0}
+    now = set(useful_now)
+    soon = set()
+    for w in weeks[1:soon_weeks]:
+        soon |= {p.pid for p in assign(roster, slots, lambda p, s, w=w: _weekly(p, w) + 1e-9)
+                 if p is not None and _weekly(p, w) > 0}
+
+    def depth(p: Player) -> float:
+        if p.position not in ("RB", "WR", "TE"):
+            return 0.0
+        return sum(_weekly(p, w) for w in weeks[:soon_weeks]) / max(1, len(weeks[:soon_weeks]))
+
+    return sorted(((by_pid[pid], c) for pid, c in costs.items()
+                   if pid in by_pid and c < dead_below and pid not in now and depth(by_pid[pid]) == 0.0
+                   and (pid not in soon or by_pid[pid].position in ("K", "DEF"))), key=lambda x: x[1])
+
+
 def bench_upgrades(
     roster: Sequence[Player],
     candidates: Iterable[Player],
@@ -273,36 +312,27 @@ def bench_upgrades(
     margin: float = 1.0,
     flex_margin: float = 1.5,
     limit: int = 3,
+    useful_now: Optional[Iterable[str]] = None,
 ) -> tuple[list[tuple[Player, float]], list[BenchUpgrade]]:
-    """Dead roster spots and the free agents who would fill them better.
+    """Dead roster spots (see `dead_spots`) and the free agents who would fill them better.
 
-    A dead spot is a player who (1) would not start in any of the next 4 weeks
-    even to cover a bye, and (2) whose departure costs (almost) no lineup points
-    over the season, e.g. a second kicker in a one-kicker league. He is swapped
-    only for a running back / receiver / tight end whose next-4-weeks average is
+    A dead spot is swapped only for a running back / receiver / tight end whose next-4-weeks average is
     at least `margin` points above the depth he gives now (a kicker or a
     quarterback gives no FLEX depth: 0)."""
     settings = settings or WaiverSettings()
     weeks = horizon(start_week, settings)
     repl = list(replacements)
-    soon = set()
-    for w in weeks[:4]:
-        soon |= {p.pid for p in assign(roster, slots, lambda p, s, w=w: _weekly(p, w) + 1e-9) if p is not None}
     costs = drop_costs(roster, slots, weeks, settings, repl)
-    by_pid = {p.pid: p for p in roster}
+    dead = dead_spots(roster, slots, weeks, costs, useful_now, dead_below=dead_below)
 
     def depth(p: Player) -> float:
         if p.position not in ("RB", "WR", "TE"):
             return 0.0
         return sum(_weekly(p, w) for w in weeks[:4]) / max(1, len(weeks[:4]))
 
-    # only spots that give no FLEX depth at all (extra kicker, defense, quarterback)
-    dead = sorted(((by_pid[pid], c) for pid, c in costs.items()
-                   if c < dead_below and depth(by_pid[pid]) == 0.0
-                   # a kicker/defense bye is covered from free agency for $0-2; a quarterback bye is not
-                   and (pid not in soon or by_pid[pid].position in ("K", "DEF"))), key=lambda x: x[1])
     taken = set(exclude)
-    pool = [c for c in candidates if c.pid not in taken and c.position in ("RB", "WR", "TE") and c.pid not in by_pid]
+    on_roster = {p.pid for p in roster}
+    pool = [c for c in candidates if c.pid not in taken and c.position in ("RB", "WR", "TE") and c.pid not in on_roster]
     base, _ = lineup_value(roster, slots, weeks, settings.discount, repl)
     out: list[BenchUpgrade] = []
     for drop, cost in dead:

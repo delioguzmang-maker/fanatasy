@@ -219,10 +219,47 @@ def test_win_week_streams_a_qb_when_the_starter_is_on_bye(tmp_path):
         res = ap.win_week(week=3)
         best = res.data["options"][0]
         assert [a.name for a in best["adds"]] == ["Jacoby Brissett"]
-        assert [d.name for d in best["drops"]] == ["Daniel Jones"]     # a third QB is not kept
+        assert best["drops"] == []                                     # there is an open bench spot
         assert best["wp"] > res.data["wp"]
-        assert "Brock Purdy (QB)" in res.text and "agrégalo YA" in res.text
+        assert "Brock Purdy (QB)" in res.text and "agrégalo YA" in res.text and "sin soltar a nadie" in res.text
         assert not mock.posts and not mock.claims                     # it only suggests
+
+
+def test_win_week_drops_a_dead_roster_spot_before_a_useful_player(tmp_path):
+    """The Malik Washington case: an injured player stuck on the bench (IR slot full) goes first,
+    and this week's starter is never called a dead spot."""
+    with MockYahoo() as mock:
+        ap = pilot(mock, tmp_path)
+        ap.games_fetcher = _no_sf(week_with_bye=3)                    # Purdy off this week: Jones starts
+        load = ap.load_roster
+
+        def full_roster(week, team_id=None):
+            r = load(week, team_id=team_id)
+            if team_id is None:
+                for p in r.players:
+                    if p.name == "Alec Pierce":
+                        p.slot = "BN"                                  # injured, on the bench
+                r.ir_size = 0                                          # no IR slot to put him in
+            return r
+
+        ap.load_roster = full_roster
+        res = ap.win_week(week=3)
+        best = res.data["options"][0]
+        assert [a.name for a in best["adds"]] == ["Jacoby Brissett"]
+        assert [d.name for d in best["drops"]] == ["Alec Pierce"]
+        dead = [p.name for p, _ in res.data["dead"]]
+        assert "Alec Pierce" in dead
+        assert "Daniel Jones" not in dead                                # he starts this week
+        assert "suelta a Alec Pierce (lugar muerto)" in res.text
+        assert "la misma lista en las celdas 5d y 6" in res.text
+
+
+def test_dead_spots_are_the_same_in_cells_5d_and_6(tmp_path):
+    with MockYahoo() as mock:
+        ap = pilot(mock, tmp_path)
+        five_d = {p.name for p, _ in ap.win_week(week=3).data["dead"]}
+        six = {p.name for p, _ in ap.waivers(week=3).data["dead_spots"]}
+        assert five_d == six == {"Daniel Jones"}                         # backup QB with no bye to cover
 
 
 def test_win_week_ignores_a_free_agent_whose_team_is_on_bye(tmp_path):
@@ -241,7 +278,16 @@ def test_bye_radar_flags_the_week_a_starter_is_off(tmp_path):
         weeks = {r["week"]: r for r in res.data["weeks"]}
         assert [p.name for p in weeks[4]["off"]] == ["Brock Purdy"]
         assert weeks[4]["total"] < weeks[5]["total"]
-        assert "Semana 4" in res.text and "No juegan: Brock Purdy (QB, SF)" in res.text
+        assert "Semana 4" in res.text and "Titulares que no juegan: Brock Purdy (QB, SF)" in res.text
+        assert "Daniel Jones" not in res.text                     # a bench player's bye costs nothing
+
+
+def test_bye_radar_by_default_starts_after_the_week_cell_5d_covers(tmp_path):
+    with MockYahoo() as mock:
+        ap = pilot(mock, tmp_path)
+        res = ap.bye_radar(weeks_ahead=2)
+        assert [r["week"] for r in res.data["weeks"]] == [4, 5]
+        assert "la semana 3 está en la 5d" in res.text
 
 
 def test_own_projections_replace_yahoo_for_skill_players(tmp_path):
@@ -366,3 +412,47 @@ def test_waivers_log_their_suggestions(tmp_path):
         sug = [r for r in logged if r.get("tipo") == "waivers"]
         assert res.data["claims"] and sug
         assert sug[-1]["sugerencias"][0]["add"] == res.data["claims"][0].add.name
+
+
+
+def test_standings_come_from_the_real_scores(tmp_path):
+    from pathlib import Path
+
+    html = (Path(__file__).parent / "fixtures" / "league_home.html").read_text()
+    for score in ("110.50", "98.20", "120.00", "90.00"):          # Mi Equipo, Rival FC, Team A, Team B
+        html = html.replace('Fz-lg">0.00<', f'Fz-lg">{score}<', 1)
+    with MockYahoo() as mock:
+        mock.pages[f"/f1/{LEAGUE}"] = html                          # the same final scores in weeks 1 and 2
+        ap = pilot(mock, tmp_path)
+        table = ap.standings(2)
+        assert [(r["team_id"], r["w"], r["l"]) for r in table] == [("1", 2, 0), ("7", 2, 0), ("4", 0, 2), ("2", 0, 2)]
+        assert table[1]["rank"] == 2 and table[1]["pf"] == 221.0       # ties on record go by points for
+        assert ap.state.data["resultados"]["1"]                       # saved: finished weeks are read once
+        gets = len(mock.gets)
+        ap.standings(2)
+        assert len(mock.gets) - gets <= 2                             # only the last week is read again
+
+
+def test_every_cell_prints_the_same_game_numbers(tmp_path):
+    with MockYahoo() as mock:
+        mock.set_status("32671", "Q")                               # a doubtful starter changes the expected
+        ap = pilot(mock, tmp_path)
+        texts = {"4": ap.lineup().text, "5": ap.matchup().text, "5b": ap.preview().text, "5d": ap.win_week().text}
+        fc = ap.forecast(3)
+        lines = [f"  Tú:    suma simple {fc.my_simple:.2f} · esperado {fc.my_ev:.2f} ± {fc.my_sd:.0f}",
+                 f"  Probabilidad de ganar: {fc.win_prob * 100:.0f}%"]
+        for cell, text in texts.items():
+            for line in lines:
+                assert line in text, (cell, line)
+        assert fc.my_simple > fc.my_ev                               # the doubtful QB is discounted
+        assert "Método:" in texts["5d"] and "mismo cálculo en las celdas 4, 5, 5b y 5d" in texts["5b"]
+
+
+def test_rival_fixes_use_the_same_discount_for_doubtful_players(tmp_path):
+    from fantasy_autopilot.matchup import audit_lineup
+    from fantasy_autopilot.models import Player
+
+    starter = Player("1", "Jadarian Price", "RB", eligible=["W/R/T"], slot="W/R/T", proj=8.55)
+    bench = Player("2", "Chimere Dike", "WR", eligible=["W/R/T"], slot="BN", proj=8.85, status="Q", p_play=0.75)
+    audit = audit_lineup([starter, bench], ["W/R/T"])
+    assert audit.issues == [] and audit.fixable == 0                  # 8.85 × 0.75 = 6.64 < 8.55: not a fix

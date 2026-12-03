@@ -79,7 +79,11 @@ def test_notebook_cells_run_against_mock(tmp_path, monkeypatch, capsys):
     assert "Parches incluidos en el paquete" in out
     assert "Ninguna noticia de pérdida de rol" in out
     assert "Rival FC" in out
-    assert "vs Rival FC (proyección de Yahoo)" in out          # 5d (no Sleeper here: Yahoo)
+    # cells 4, 5, 5b and 5d print the same game forecast (the user saw three different numbers)
+    import re
+    probs = re.findall(r"Probabilidad de ganar: (\d+%)", out)
+    assert len(probs) >= 4 and len(set(probs)) == 1, probs
+    assert "Método: proyección de Yahoo" in out                  # no Sleeper here: Yahoo
     assert "Radar de descansos" in out                         # 5e
     assert "La proyección propia necesita Sleeper" in out       # 7e without Sleeper
     assert "¿FUERON BUENAS LAS SUGERENCIAS?" in out              # 7f
