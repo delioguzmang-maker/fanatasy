@@ -21,7 +21,7 @@ def pl(pid, name, slot, proj, pos="RB", eligible=("RB", "W/R/T"), **kw):
 # ------------------------------------------------------------- role alerts
 def test_fresh_role_news_triggers_swap_and_old_news_is_ignored():
     text = ("Oct 18, 9:53 AM: Cam Skattebo has been benched for fumbles and Devin Singletary will lead the "
-            "backfield. Sep 20: Skattebo fumble in practice drew attention.")
+            "backfield. Sep 20: Skattebo was benched in practice after a fumble.")
     sig = role.role_signal(text, SUNDAY, TZ, max_age_hours=120)
     assert len(sig.fresh_bad) == 1 and "benched" in sig.fresh_bad[0].text
     assert sig.old_ignored == 1

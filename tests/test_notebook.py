@@ -87,6 +87,7 @@ def test_notebook_cells_run_against_mock(tmp_path, monkeypatch, capsys):
     assert "Radar de descansos" in out                         # 5e
     assert "La proyección propia necesita Sleeper" in out       # 7e without Sleeper
     assert "¿FUERON BUENAS LAS SUGERENCIAS?" in out              # 7f
+    assert "LO QUE APRENDÍ DE LAS SEMANAS 1 A 2" in out         # 7f learns from the finished weeks
     assert "EXAMEN: ¿quién agrega y en qué posición?" in out or "no se puede examinar la predicción" in out
     assert "Waivers semana 3" in out
     assert "NEUTRAL" in out

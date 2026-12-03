@@ -15,6 +15,11 @@ Two kinds of words, on purpose:
 
 Keyword matching gives false alarms, so by default the alert only notifies;
 it changes the lineup by itself only when ``role_auto_swap`` is on.
+
+Learned from week 13 (Bucky Irving: «He also committed a fumble that stayed with
+Tampa Bay», an old line with no date, after a normal game): a single fumble is
+not a lost job, and an undated sentence is not an alert when his last game's
+touches were normal (Sleeper stats).
 """
 
 from __future__ import annotations
@@ -31,7 +36,7 @@ from bs4 import BeautifulSoup
 ROLE_BAD = [
     "downgraded", "downgrade", "demoted", "demotion", "benched", "reduced role", "smaller role",
     "lesser role", "fewer snaps", "fewer touches", "limited snaps", "committee", "split work",
-    "split carries", "lose work", "losing work", "lost his job", "lose his job", "fumble",
+    "split carries", "lose work", "losing work", "lost his job", "lose his job", "doghouse",
     "not start", "won't start", "will not start", "pitch count", "backup role", "no longer the starter",
     "out of the rotation", "healthy scratch", "snap share dropped", "phased out",
 ]
@@ -124,6 +129,14 @@ class RoleAlert:
         else:
             base += " Ningún suplente le gana aun contándolo así: déjalo."
         return base
+
+
+def usage_normal(rec: Optional[tuple], min_base: float = 6.0, ratio: float = 0.7) -> bool:
+    """His last game's touches were at least 70% of his usual: the role news did not show on the field."""
+    if not rec:
+        return False
+    last, base = rec
+    return base is not None and base >= min_base and last is not None and last >= ratio * base
 
 
 def usage_drop(rec: Optional[tuple], min_base: float = 6.0, ratio: float = 0.4) -> str:
@@ -231,11 +244,13 @@ def check_roster(
     with_swap: bool = True,
     usage: Optional[dict] = None,
     penalty_confirmed: float = 0.3,
+    quiet: Optional[list] = None,
 ) -> tuple[list[RoleAlert], list[str], list[str]]:
     """Alerts for unlocked starters with fresh role news, each with the best bench swap.
 
     `fetch_text(pid) -> str` returns the note text (cached by the caller).
-    Returns (alerts, good-news lines for bench players, failures)."""
+    Returns (alerts, good-news lines for bench players, failures). Undated news about a player
+    whose last game's usage was normal is not an alert: it goes to `quiet` (if given) instead."""
     starters = [p for p in players if p.is_starter and not p.locked]
     bench = [p for p in players if p.slot == "BN" and not p.locked and p.prob > 0 and not p.on_bye]
     alerts, good, failures = [], [], []
@@ -256,6 +271,12 @@ def check_roster(
                 alerts.append(RoleAlert(p.pid, p.name, p.slot, p.expected, 1.0, [], False, usage_note=drop))
             continue
         undated = not sig.fresh_bad
+        rec = (usage or {}).get(p.pid)
+        if undated and usage_normal(rec):
+            if quiet is not None:
+                quiet.append(f"{p.name}: noticia sin fecha «{sig.undated_bad[0].text[:120]}», pero en su último "
+                             f"partido tuvo {rec[0]:.0f} toques (normal {rec[1]:.1f}): no es alerta")
+            continue
         factor = penalty_undated if undated else penalty
         if drop and not undated:
             factor = penalty_confirmed  # news AND his touches already fell: the role loss is real

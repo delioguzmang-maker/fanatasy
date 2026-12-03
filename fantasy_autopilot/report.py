@@ -206,11 +206,49 @@ def forecast_lines(fc) -> list[str]:
         if abs(fc.win_prob_now - fc.win_prob) >= 0.005:
             line += f" ({_pct(fc.win_prob_now)} si él no corrige su alineación)"
         lines.append(line)
+    q = (f"un Q cuenta {fc.q_factor:.2f}, medido en tu liga" if getattr(fc, "q_learned", False)
+         else f"un Q cuenta {getattr(fc, 'q_factor', 0.75):.2f} hasta que la celda 7f lo mida en tu liga")
     lines.append(f"  Método: {src}. «Suma simple» = proyecciones sumadas. «Esperado» = cada dudoso × su probabilidad "
-                 "de jugar, más el suplente que entraría si sale inactivo (cada suplente cubre a uno). «±» = variación "
-                 "típica de un equipo en una semana" + (f", ajustada con tu liga (× {fc.sd_scale:.2f})"
-                                                       if abs(fc.sd_scale - 1.0) > 0.01 else "") + ".")
+                 f"de jugar ({q}), más el suplente que entraría si sale inactivo (cada suplente cubre a uno). «±» = "
+                 "variación típica de un equipo en una semana" + (f", ajustada con tu liga (× {fc.sd_scale:.2f})"
+                                                                  if abs(fc.sd_scale - 1.0) > 0.01 else "") + ".")
     return lines
+
+
+def learning_report(d: dict) -> str:
+    """What learn_from_past measured (cell 7f)."""
+    lines = [f"LO QUE APRENDÍ DE LAS SEMANAS 1 A {d['hasta']} (se guarda y lo usan desde ya las celdas 4, 5, 5b y 5d)"]
+    q = d.get("q")
+    if q is None:
+        lines.append("• Dudosos (Q): todavía no hay estado_log.csv (se escribe cada vez que corres la celda 4 o 5).")
+    elif q.get("raw") is None:
+        lines.append(f"• Dudosos (Q): {q['texto']}")
+    else:
+        lines.append(f"• Dudosos (Q): {q['texto']} Desde ahora un Q cuenta {q['factor']:.2f} (antes 0.75).")
+    b, a = d.get("before") or {}, d.get("after") or {}
+    if a.get("n"):
+        lines.append(f"• Probabilidad de ganar, examinada en {a['n']} partidos ya jugados de tu liga (con la proyección de "
+                     f"Yahoo de la alineación que cada uno jugó): el favorito ganó {a['favorito']} de {a['n']} "
+                     f"({a['favorito'] / a['n']:.0%}).")
+        lines.append(f"  Brier (0.25 = tirar una moneda; más bajo = mejor): {b.get('brier', 0):.3f} con la «±» de antes, "
+                     f"{a['brier']:.3f} con la ajustada.")
+        for k in a.get("buckets", []):
+            lines.append(f"    favorito al {k['rango']}: el modelo decía {k['predicho']:.0%}, ganó el {k['real']:.0%} "
+                         f"({k['n']} partidos)")
+    else:
+        lines.append("• Probabilidad de ganar: sin partidos para examinar (corre la 7d para guardar las semanas de "
+                     "todos los equipos).")
+    if d.get("raw") is not None:
+        how = ("los equipos se alejan de su proyección" + (" más" if d["raw"] > 1 else " menos")
+               + f" de lo que suponía el modelo ({d['raw']:.2f}×, en {d['team_weeks']} semanas-equipo)")
+        lines.append(f"• Variación de los marcadores: {how}. "
+                     + (f"La «±» ahora se multiplica por {d['scale']:.2f} (con freno hacia 1)." if d["used"] else
+                        "Son pocas semanas-equipo (hacen falta 24): la «±» no se cambia todavía."))
+    if not d.get("from_7d"):
+        lines.append("  (Sin la celda 7d solo tengo tus partidos; con ella aprendo de los 12 equipos.)")
+    lines.append("• Alertas de rol: una noticia sin fecha ya no es alerta si en su último partido tuvo su uso normal, "
+                 "y un fumble solo no cuenta como pérdida de puesto (la falsa alarma de Bucky Irving).")
+    return "\n".join(lines)
 
 
 def matchup_report(fc, audit: LineupAudit) -> str:

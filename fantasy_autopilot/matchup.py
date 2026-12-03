@@ -64,6 +64,8 @@ class Forecast:
     roster: object = None
     opp_roster: object = None
     computed_at: float = 0.0
+    q_factor: float = 0.75     # how much a Questionable player counts (measured in your league once 7f ran)
+    q_learned: bool = False
 
 
 def win_probability(my_mean: float, my_sd: float, opp_mean: float, opp_sd: float) -> float:

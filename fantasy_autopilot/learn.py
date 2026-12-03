@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from dataclasses import dataclass, field
 from itertools import product
@@ -113,3 +114,71 @@ def lineup_comparison(rows_with_own: Sequence[tuple[PastRow, float]], slots: Seq
         out.diff = float(sum(diffs))
         out.se = float(np.std(diffs, ddof=1) * np.sqrt(len(diffs))) if len(diffs) > 1 else 0.0
     return out
+
+
+# ---------------------------------------------------------------- win-probability calibration
+@dataclass
+class TeamWeek:
+    proj: float        # Yahoo's projection of the lineup the team played (sum of its starters)
+    real: float        # points it scored
+    var: float         # the model's variance of that lineup (same position spreads as the forecast)
+
+
+def team_weeks(rows: Iterable[PastRow], team_of: Callable[[PastRow], str]) -> dict[tuple[str, int], TeamWeek]:
+    """Starters' projections and real points for every team and finished week."""
+    from .matchup import CV
+
+    out: dict[tuple[str, int], TeamWeek] = {}
+    for r in rows:
+        if r.slot in ("BN", "IR") or r.proj is None or r.pts is None:
+            continue
+        t = out.setdefault((team_of(r), r.week), TeamWeek(0.0, 0.0, 0.0))
+        t.proj += r.proj
+        t.real += r.pts
+        t.var += (CV.get(r.pos, 0.6) * max(r.proj, 0.0)) ** 2
+    return {k: t for k, t in out.items() if t.proj > 30 and t.var > 0}
+
+
+def spread_scale(tw: dict[tuple[str, int], TeamWeek], strength: float = 30.0,
+                 lo: float = 0.7, hi: float = 1.6) -> tuple[float, int, Optional[float]]:
+    """How far the league's scores land from their projection, against what the model assumes.
+
+    z = (real - projection) / the model's spread, for every team-week; the league-wide bias is
+    removed (it moves both teams of a game the same way). raw = spread of z (1.0 = the model is
+    right), pulled toward 1.0 with `strength` team-weeks. Returns (scale, n, raw)."""
+    z = [(t.real - t.proj) / math.sqrt(t.var) for t in tw.values()]
+    n = len(z)
+    if n < 2:
+        return 1.0, n, None
+    raw = float(np.std(z, ddof=1))
+    scale = math.sqrt((n * raw ** 2 + strength) / (n + strength))
+    return min(hi, max(lo, scale)), n, raw
+
+
+def win_calibration(results: dict[int, list[tuple[str, float, str, float]]],
+                    tw: dict[tuple[str, int], TeamWeek], scale: float = 1.0) -> dict[str, Any]:
+    """The win probability the model would have given before every past game, against who won.
+
+    Brier score: mean of (probability - result)²; 0.25 is a coin flip, lower is better."""
+    from .matchup import win_probability
+
+    cases = []
+    for week, games in results.items():
+        for a, sa, b, sb in games:
+            ta, tb = tw.get((str(a), int(week))), tw.get((str(b), int(week)))
+            if ta is None or tb is None or sa == sb:
+                continue
+            p = win_probability(ta.proj, math.sqrt(ta.var) * scale, tb.proj, math.sqrt(tb.var) * scale)
+            fav = max(p, 1 - p)
+            cases.append((fav, (p >= 0.5) == (sa > sb), (p - (1.0 if sa > sb else 0.0)) ** 2))
+    if not cases:
+        return {"n": 0}
+    buckets = []
+    for lo_, hi_ in ((0.5, 0.6), (0.6, 0.7), (0.7, 0.8), (0.8, 1.01)):
+        sel = [c for c in cases if lo_ <= c[0] < hi_]
+        if sel:
+            buckets.append({"rango": f"{lo_:.0%}–{min(hi_, 1.0):.0%}", "n": len(sel),
+                            "predicho": float(np.mean([c[0] for c in sel])),
+                            "real": float(np.mean([c[1] for c in sel]))})
+    return {"n": len(cases), "brier": float(np.mean([c[2] for c in cases])),
+            "favorito": sum(c[1] for c in cases), "buckets": buckets}

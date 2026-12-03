@@ -212,6 +212,7 @@ class Autopilot:
         self._own: dict[int, dict[tuple[str, str], float]] = {}
         self._own_at: dict[int, float] = {}
         self._forecasts: dict[int, Forecast] = {}
+        self.role_quiet: list[str] = []      # role news left out because his last game was normal
         self._bonus: Optional[dict[str, float]] = None
         self._implied: Optional[dict[tuple[int, int, str], float]] = None
 
@@ -413,8 +414,7 @@ class Autopilot:
             self._sleeper_projections(players, week)
         if self.cfg.projections in ("propia", "auto"):
             self.apply_own(players, week)
-        probs = dict(DEFAULT_PROBS)
-        probs.update(self.cfg.status_probs)
+        probs = self.status_probs()
         apply_status_model(players, self.cfg.p_play_overrides, probs)
         lead = timedelta(minutes=self.cfg.inactives_posted_minutes)
         for p in players:
@@ -733,12 +733,16 @@ class Autopilot:
         return text
 
     def role_alerts(self, roster: Roster) -> tuple[list[role_mod.RoleAlert], list[str]]:
+        """Role-loss news for your starters. Undated news about a player whose last game was normal
+        is left out of the alerts and listed in `self.role_quiet` (the Bucky Irving false alarm)."""
+        self.role_quiet = []
         try:
             alerts, good, failures = role_mod.check_roster(
                 roster.players, self.note_text, self.now_fn(), self.tz,
                 penalty=self.cfg.role_penalty, penalty_undated=self.cfg.role_penalty_undated,
                 max_age_hours=self.cfg.role_news_hours, with_swap=False,
                 usage=self.usage(roster.players, roster.week), penalty_confirmed=self.cfg.role_penalty_confirmed,
+                quiet=self.role_quiet,
             )
         except YahooSessionExpired:
             raise
@@ -986,8 +990,7 @@ class Autopilot:
                 c.on_bye = True
                 c.weekly[week] = 0.0
         # free agents get the same injury discount as your own players (Out = 0 this week, etc.)
-        probs = dict(DEFAULT_PROBS)
-        probs.update(self.cfg.status_probs)
+        probs = self.status_probs()
         apply_status_model(out, self.cfg.p_play_overrides, probs)
         for c in out:
             apply_injury_outlook(c, week, status_is_for_this_game=True)
@@ -1240,6 +1243,73 @@ class Autopilot:
         rows = sorted(table.items(), key=lambda kv: (-(kv[1]["w"] + 0.5 * kv[1]["t"]), -kv[1]["pf"]))
         return [{"rank": i + 1, "team_id": tid, "name": names.get(tid, tid), **r} for i, (tid, r) in enumerate(rows)]
 
+    # ------------------------------------------------- learning from past weeks
+    def learned_probs(self) -> dict[str, float]:
+        """Discounts for injury tags measured in this league by `learn_from_past` (cell 7f)."""
+        out = {}
+        for k, v in (self.state.data.get("status_probs_learned") or {}).items():
+            try:
+                out[str(k)] = min(1.0, max(0.3, float(v)))
+            except (TypeError, ValueError):
+                continue
+        return out
+
+    def status_probs(self) -> dict[str, float]:
+        """Chance of playing for each injury tag: the defaults, then what your league taught, then your config."""
+        probs = dict(DEFAULT_PROBS)
+        probs.update(self.learned_probs())
+        probs.update(self.cfg.status_probs)
+        return probs
+
+    def learn_from_past(self) -> RunResult:
+        """What the finished weeks teach. Saved in state.json and used from then on by every cell:
+
+        * the Questionable discount: what the players tagged Q before kickoff (yours and your rivals',
+          estado_log.csv) really scored, against healthy players;
+        * the score spread: how far this league's teams land from their projection, so the win
+          probability is neither over- nor under-confident;
+        * the check: the win probability the model would have given before every past game of the
+          league, against who won (Brier score)."""
+        self.warnings = []
+        last = self._target_week() - 1
+        data: dict[str, Any] = {"hasta": last}
+        if last < 1:
+            return RunResult("learn", "Sin semanas jugadas", "Todavía no hay semanas terminadas.", notify=False)
+        log_rows = calibration.read_log(self.cfg.state_path / "estado_log.csv")
+        if log_rows:
+            snaps = {k: r for k, r in calibration.last_snapshots(log_rows).items() if k[0] <= last}
+            points, _ = self.real_points(sorted({w for w, _ in snaps}))
+            actual = {}
+            for (w, pid), r in snaps.items():
+                v = points(w, r.get("name", ""), r.get("pos", ""))
+                if v is not None:
+                    actual[(w, pid)] = v
+            q = calibration.questionable_factor(log_rows, actual, prior=DEFAULT_PROBS["Q"])
+            data["q"] = q
+            if q["raw"] is not None:
+                self.state.data["status_probs_learned"] = {"Q": round(q["factor"], 3)}
+        rows = self.history_rows(list(range(1, last + 1)))
+        tw = learn.team_weeks(rows, lambda r: r.team_id or r.side)
+        scale, n_tw, raw = learn.spread_scale(tw)
+        results = self.results(last)
+        data.update(team_weeks=n_tw, raw=raw, scale=scale, used=n_tw >= 24,
+                    before=learn.win_calibration(results, tw, 1.0), after=learn.win_calibration(results, tw, scale),
+                    from_7d=bool(hist_mod.read_7d_csv(self.cfg.state_path / "historial_proyecciones.csv")))
+        if data["used"]:
+            self.state.data["sd_scale"] = round(scale, 3)
+        self.state.data["aprendido"] = {"fecha": self.now_fn().isoformat(timespec="minutes"), "hasta": last,
+                                        "q": self.learned_probs().get("Q"), "sd_scale": self.sd_scale(),
+                                        "partidos": data["after"].get("n", 0)}
+        self.state.save()
+        self._forecasts.clear()           # the next forecast uses what was just learned
+        text = rpt.learning_report(data)
+        if self.warnings:
+            text += "\nAvisos:\n" + "\n".join(f"  ⚠ {w}" for w in self.warnings)
+        cal = data["after"]
+        title = (f"Aprendido: el favorito ganó {cal['favorito']} de {cal['n']}" if cal.get("n")
+                 else "Aprendido: sin partidos para examinar")
+        return RunResult("learn", title, text, notify=False, data=data)
+
     # ------------------------------------------- one forecast shared by every cell
     FORECAST_TTL = 600   # seconds: cells run within ten minutes show exactly the same numbers
 
@@ -1315,6 +1385,7 @@ class Autopilot:
             win_prob=win_probability(my_ev, my_sd, opp_ev, opp_sd),
             win_prob_now=win_probability(my_ev, my_sd, total(opp_now), team_sd(opp_now.starters(), scale, self._sd_of)),
             live=live, source="propia" if self._own.get(week) else "Yahoo", sd_scale=scale,
+            q_factor=self.status_probs().get("Q", DEFAULT_PROBS["Q"]), q_learned="Q" in self.learned_probs(),
             my_scored=mine.scored, opp_scored=theirs.scored, my_pending=mine.pending, opp_pending=theirs.pending,
             plan=plan, opp_plan=opp_best, roster=roster, opp_roster=opp_roster, computed_at=time.time(),
         )
