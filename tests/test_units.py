@@ -180,6 +180,19 @@ def test_trade_evaluator_accepts_a_real_upgrade():
     assert rep.delta > 5 and rep.verdict.startswith("ACEPTAR")
 
 
+def test_trade_shows_the_playoff_weeks_apart():
+    """First place in week 13: a player who helps now but is on bye in week 15 is flagged."""
+    roster = small_roster()
+    now_guy = p("32", "Now WR", "WR", {w: (24.0 if w < 15 else 0.0 if w == 15 else 9.0) for w in range(3, 18)})
+    rep = evaluate_trade(roster, [roster[4]], [now_guy], SLOTS, 13, 12, WaiverSettings(), playoff_weeks=[15, 16, 17])
+    assert rep.playoff_weeks == [15, 16, 17]
+    assert rep.regular == pytest.approx(22.0)                 # 24 instead of WR1's 13, two weeks
+    assert rep.playoffs < -10                                 # nothing in week 15, 9 instead of 13 after
+    line = next(c for c in rep.checks if c.startswith("5) Playoffs (S15–S17)"))
+    assert "temporada regular que queda (S13–S14)" in line
+    assert rep.playoffs < 0 and "OJO: te ayuda ahora y te quita en playoffs" in line
+
+
 # ------------------------------------------------------------------ misc
 
 def test_win_probability_symmetry():

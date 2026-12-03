@@ -28,6 +28,17 @@ class TradeReport:
     checks: list[str] = field(default_factory=list)
     drops: list[Player] = field(default_factory=list)
     verdict: str = ""
+    playoff_weeks: list[int] = field(default_factory=list)
+
+    @property
+    def playoffs(self) -> float:
+        """Lineup points the trade adds over the fantasy playoff weeks (not discounted)."""
+        return sum(d for w, d in self.per_week.items() if w in self.playoff_weeks)
+
+    @property
+    def regular(self) -> float:
+        """Lineup points the trade adds over the regular-season weeks still to play."""
+        return sum(d for w, d in self.per_week.items() if w not in self.playoff_weeks)
 
     @property
     def delta(self) -> float:
@@ -48,6 +59,7 @@ def evaluate_trade(
     settings: Optional[WaiverSettings] = None,
     free_agents: Sequence[Player] = (),
     threshold: float = 5.0,
+    playoff_weeks: Sequence[int] = (),
 ) -> TradeReport:
     settings = settings or WaiverSettings()
     weeks = horizon(start_week, settings)
@@ -74,6 +86,7 @@ def evaluate_trade(
         before=before, after=after,
         per_week={w: after_w[w] - before_w[w] for w in weeks},
         drops=drops,
+        playoff_weeks=[w for w in playoff_weeks if w in weeks],
     )
 
     report.checks.append(
@@ -103,7 +116,16 @@ def evaluate_trade(
     report.checks.append(
         f"4) Puntos de alineación (ponderados) antes {before:.1f} → después {after:.1f} ({report.delta:+.1f})."
     )
-    report.checks.append("5) Antes de enviarlo, pásalo también por el evaluador de trades de Yahoo.")
+    if report.playoff_weeks:
+        pw = report.playoff_weeks
+        rest = [w for w in weeks if w not in pw]
+        line = (f"5) Playoffs (S{pw[0]}–S{pw[-1]}): {report.playoffs:+.1f} pts"
+                + (f" · temporada regular que queda (S{rest[0]}–S{rest[-1]}): {report.regular:+.1f} pts" if rest else ""))
+        if rest and report.playoffs * report.regular < 0 and max(abs(report.playoffs), abs(report.regular)) >= 2:
+            line += (" — OJO: te ayuda ahora y te quita en playoffs" if report.playoffs < 0
+                     else " — te quita ahora y te ayuda en playoffs")
+        report.checks.append(line)
+    report.checks.append("6) Antes de enviarlo, pásalo también por el evaluador de trades de Yahoo.")
     if report.delta >= threshold:
         report.verdict = f"ACEPTAR: sube tu alineación {report.delta:+.1f} pts en lo que queda."
     elif report.delta <= -threshold:

@@ -72,7 +72,10 @@ def test_notebook_cells_run_against_mock(tmp_path, monkeypatch, capsys):
                        "#@title 5b.", "#@title 5c.", "#@title 5d.", "#@title 5e.", "#@title 6. Waivers",
                        "#@title 7e.", "#@title 7f.", "#@title 6c.", "#@title 6d.",
                        "#@title 6e.", "# ===== CELDA 7c", "#@title 7. Evaluar"):
-            exec(compile(cell(prefix), prefix, "exec"), ns)
+            src = cell(prefix)
+            if prefix == "#@title 7. Evaluar":            # the form's fields, as the user fills them
+                src = src.replace('DOY = ""', 'DOY = "Rashod Bateman"').replace('RECIBO = ""', 'RECIBO = "Michael Pittman Jr."')
+            exec(compile(src, prefix, "exec"), ns)
     out = capsys.readouterr().out
     assert "Semana 3" in out
     assert "Alineación semana 3" in out
@@ -90,7 +93,8 @@ def test_notebook_cells_run_against_mock(tmp_path, monkeypatch, capsys):
     assert "LO QUE APRENDÍ DE LAS SEMANAS 1 A 2" in out         # 7f learns from the finished weeks
     assert "EXAMEN: ¿quién agrega y en qué posición?" in out or "no se puede examinar la predicción" in out
     assert "Waivers semana 3" in out
-    assert "NEUTRAL" in out
+    assert "Trade: das Rashod Bateman · recibes Michael Pittman Jr." in out
+    assert "5) Playoffs (S15–S17)" in out and "Veredicto" in out
     assert "Posición por posición" in out
     assert "CÓMO JUEGA CADA MANAGER" in out   # cell 6c got past the manager profiles
     assert not mock.posts  # default mode "sugerir" never writes

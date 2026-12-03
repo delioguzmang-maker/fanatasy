@@ -1109,9 +1109,10 @@ class Autopilot:
         text = rpt.claims_report(week, self.cfg.mode, claims, balance, rival_max, history, writes,
                                  ir_moves, self.warnings, f"{self.web.url('/players')}?status=A")
         text += rpt.bench_report(dead, upgrades)
+        bench = ", ".join(f"{u.add.name} ($1)" if u.on_waivers else f"{u.add.name} (FA)" for u in upgrades)
         title = f"Waivers semana {week}: " + (
             ", ".join(f"{c.add.name} ${c.bid}" if c.on_waivers else f"{c.add.name} (FA)" for c in claims)
-            if claims else "no pujes")
+            if claims else (f"ninguna puja por titulares; mejora de banca: {bench}" if upgrades else "no pujes"))
         return RunResult("waivers", title, text, changed=bool(claims), urgent=any(not w.ok for w in writes),
                          writes=writes, data={"claims": claims, "candidates": candidates, "roster": roster,
                                               "dead_spots": dead, "bench_upgrades": upgrades})
@@ -1839,9 +1840,28 @@ class Autopilot:
             get_players.append(found)
             if re.match(r"(free agent|waivers?\b|fa$|w \()", found.owner.strip().lower()):
                 free.append(found.name)
+        wset = self.waiver_settings()
+        try:
+            first_playoff = self.league_settings().playoff_start_week or 15
+        except YahooSessionExpired:
+            raise
+        except Exception:  # noqa: BLE001
+            first_playoff = 15
+        playoffs = list(range(first_playoff, wset.last_week + 1))
         rep = evaluate_trade(active, give_players, get_players, roster.slots, start,
-                             len(roster.slots) + roster.bench_size, self.waiver_settings())
+                             len(roster.slots) + roster.bench_size, wset, playoff_weeks=playoffs)
         text = rpt.trade_report(rep)
+        try:
+            me = next((r for r in self.standings() if str(r["team_id"]) == str(self.cfg.team_id)), None)
+        except YahooSessionExpired:
+            raise
+        except Exception:  # noqa: BLE001
+            me = None
+        if me and rep.playoff_weeks:
+            text += (f"\nVas {me['rank']}.º ({me['w']}-{me['l']}" + (f"-{me['t']}" if me["t"] else "") + "): "
+                     + ("con tu lugar en playoffs casi seguro, lo que más cuenta son las semanas "
+                        if me["rank"] <= 2 else "necesitas ganar ya y también llegar fuerte a las semanas ")
+                     + f"S{rep.playoff_weeks[0]}–S{rep.playoff_weeks[-1]} ({rep.playoffs:+.1f} pts con este trade).")
         if free:
             text = (f"Ojo: {', '.join(free)} no tiene dueño ({'agente libre / waivers'}). No se consigue con un "
                     "trade: se agrega en waivers (celda 6). Abajo va el cálculo como si lo agregaras.\n\n" + text)
